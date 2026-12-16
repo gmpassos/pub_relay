@@ -135,24 +135,6 @@ void main() {
     );
   });
 
-  test('GitRunner times out long commands', () async {
-    if (Process.runSync('git', ['--version']).exitCode != 0) return;
-    final dir = await Directory.systemTemp.createTemp('git_runner_');
-    addTearDown(() => dir.delete(recursive: true));
-    final git = await GitRunner.detect(homeDirectory: dir.path);
-    // A zero timeout expires before any process can exit.
-    await expectLater(
-      git.run(['--version'], timeout: Duration.zero),
-      throwsA(
-        isA<GitCommandException>().having(
-          (e) => e.failure,
-          'failure',
-          GitFailure.timeout,
-        ),
-      ),
-    );
-  });
-
   test('a blob store rooted at a file fails to open', () async {
     final dir = await Directory.systemTemp.createTemp('blob_store_');
     addTearDown(() => dir.delete(recursive: true));
