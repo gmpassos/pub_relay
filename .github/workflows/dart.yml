@@ -44,12 +44,15 @@ jobs:
           uname -a
       - name: Install dependencies
         run: dart pub get
-      - name: Run tests (VM)
-        run: dart test --platform vm --coverage=./coverage
-      - name: Generate coverage report
+      # test_with_coverage runs the suite and collects coverage through one
+      # VM service session, writing coverage/lcov.info directly. (`dart test
+      # --coverage` opens a VM service connection per test file, and one of
+      # them occasionally failed with "Connection reset by peer" while
+      # loading a test suite.)
+      - name: Run tests with coverage (VM)
         run: |
           dart pub global activate coverage
-          dart pub global run coverage:format_coverage --packages=.dart_tool/package_config.json --report-on=lib --lcov -o ./coverage/lcov.info -i ./coverage
+          dart pub global run coverage:test_with_coverage
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         env:
