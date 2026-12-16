@@ -137,6 +137,38 @@ class MockUpstream {
   /// the .tar.gz), like nginx with octet-stream in `gzip_types`.
   bool gzipArchiveTransfer = false;
 
+  /// Answer archive requests with this status (and no body).
+  int? archiveStatus;
+
+  /// Serve archives with chunked transfer encoding (no Content-Length).
+  bool chunkedArchives = false;
+
+  /// Serve empty archives.
+  bool emptyArchives = false;
+
+  /// Send `Last-Modified` instead of `ETag` on listings and answer
+  /// `If-Modified-Since` with 304.
+  bool useLastModified = false;
+
+  /// `If-Modified-Since` headers received for listings.
+  final List<String?> ifModifiedSinceHeaders = [];
+
+  /// Raw listing body to send instead of the real listing.
+  String? listingBodyOverride;
+
+  /// Raw advisories body to send instead of the real one.
+  String? advisoriesBodyOverride;
+
+  /// Archive requests get a redirect with no `Location` header.
+  bool redirectWithoutLocation = false;
+
+  /// Archive requests redirect to themselves (a redirect loop).
+  bool redirectArchivesToSelf = false;
+
+  /// Archive responses send headers and half the body, then stall for this
+  /// long before finishing.
+  Duration? stallArchives;
+
   /// Archive URLs in listings are served from this other mock (to test
   /// cross-host archive storage); null serves them here.
   MockUpstream? archiveHost;
@@ -312,7 +344,8 @@ class MockUpstream {
       } else {
         response.headers.contentType = ContentType.json;
         response.write(
-          jsonEncode({'advisories': [], 'advisoriesUpdated': null}),
+          advisoriesBodyOverride ??
+              jsonEncode({'advisories': [], 'advisoriesUpdated': null}),
         );
       }
       await response.close();
@@ -341,20 +374,33 @@ class MockUpstream {
       await response.close();
       return;
     }
-    final body = jsonEncode({
-      'name': package,
-      'latest': _versionJson(versions.last),
-      'versions': [for (final v in versions) _versionJson(v)],
-    });
+    final body =
+        listingBodyOverride ??
+        jsonEncode({
+          'name': package,
+          'latest': _versionJson(versions.last),
+          'versions': [for (final v in versions) _versionJson(v)],
+        });
     final etag = '"${sha256Hex(utf8.encode(body)).substring(0, 16)}"';
-    if (supportEtags && request.headers.value('if-none-match') == etag) {
+    const lastModified = 'Wed, 16 Dec 2026 10:00:00 GMT';
+    ifModifiedSinceHeaders.add(request.headers.value('if-modified-since'));
+    if (useLastModified) {
+      if (request.headers.value('if-modified-since') == lastModified) {
+        response.statusCode = 304;
+        await response.close();
+        return;
+      }
+      response.headers.set('last-modified', lastModified);
+    } else if (supportEtags && request.headers.value('if-none-match') == etag) {
       response.statusCode = 304;
       await response.close();
       return;
     }
-    response.headers
-      ..contentType = ContentType('application', 'vnd.pub.v2+json')
-      ..set('etag', etag);
+    response.headers.contentType = ContentType(
+      'application',
+      'vnd.pub.v2+json',
+    );
+    if (!useLastModified) response.headers.set('etag', etag);
     final accepts = request.headers.value('accept-encoding') ?? '';
     if (gzipListings && accepts.contains('gzip')) {
       // Like pub.dev: Content-Length is the *compressed* size.
@@ -372,6 +418,23 @@ class MockUpstream {
   Future<void> _serveArchive(HttpRequest request, String name) async {
     final response = request.response;
     if (archiveDelay > Duration.zero) await Future<void>.delayed(archiveDelay);
+    if (archiveStatus case final status?) {
+      response.statusCode = status;
+      await response.close();
+      return;
+    }
+    if (redirectWithoutLocation) {
+      response.statusCode = 302;
+      await response.close();
+      return;
+    }
+    if (redirectArchivesToSelf) {
+      response
+        ..statusCode = 302
+        ..headers.set('location', request.uri.path);
+      await response.close();
+      return;
+    }
     final redirect = redirectArchivesTo;
     if (redirect != null) {
       response
@@ -416,7 +479,26 @@ class MockUpstream {
       await response.close();
       return;
     }
+    if (emptyArchives) {
+      response.contentLength = 0;
+      await response.close();
+      return;
+    }
+    if (chunkedArchives) {
+      // No Content-Length: the relay cannot know the size in advance.
+      response.add(entry.archive);
+      await response.close();
+      return;
+    }
     response.contentLength = entry.archive.length;
+    if (stallArchives case final stall?) {
+      response.add(entry.archive.sublist(0, entry.archive.length ~/ 2));
+      await response.flush();
+      await Future<void>.delayed(stall);
+      response.add(entry.archive.sublist(entry.archive.length ~/ 2));
+      await response.close().catchError((Object _) {});
+      return;
+    }
     if (corruptArchiveResponses > 0) {
       corruptArchiveResponses--;
       final corrupted = List<int>.of(entry.archive);

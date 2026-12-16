@@ -238,7 +238,7 @@ upstreams:
   - id: pub-dev
     url: https://pub.dev
   - id: onepub
-    url: https://onepub.dev/api/soaddavuhn/
+    url: https://onepub.dev/api/your-org-id/
     auth:
       token_env: ONEPUB_TOKEN
     cache:
@@ -444,7 +444,7 @@ upstreams:
   - id: pub-dev
     url: https://pub.dev
   - id: onepub
-    url: https://onepub.dev/api/soaddavuhn/
+    url: https://onepub.dev/api/your-org-id/
     auth:
       token_env: ONEPUB_TOKEN
 auth:
@@ -612,7 +612,7 @@ pub_relay 1.0.0
   Client auth: required, 3 token(s)
   Routes:
     /           → pub-dev  https://pub.dev/  (anonymous, metadata TTL 10m)
-    /onepub/    → onepub  https://onepub.dev/api/soaddavuhn/  (token from env:ONEPUB_TOKEN, metadata TTL 2m)
+    /onepub/    → onepub  https://onepub.dev/api/your-org-id/  (token from env:ONEPUB_TOKEN, metadata TTL 2m)
   Cached:      1834 file(s), 412 MiB
 
 Point clients at it with:
@@ -668,7 +668,7 @@ URL plus that prefix:
 dependencies:
   # Before: straight to OnePub
   # message_hub:
-  #   hosted: https://onepub.dev/api/soaddavuhn/
+  #   hosted: https://onepub.dev/api/your-org-id/
   #   version: ^2.0.1
 
   # After: through the relay's /onepub/ route
@@ -710,7 +710,7 @@ upstreams:
     url: https://pub.dev
 
   - id: onepub
-    url: https://onepub.dev/api/soaddavuhn/   # your org's hosted URL
+    url: https://onepub.dev/api/your-org-id/   # your org's hosted URL
     auth:
       mode: token
       token_env: ONEPUB_TOKEN                 # a OnePub CI/service token

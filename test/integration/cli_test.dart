@@ -377,6 +377,192 @@ auth:
     });
   });
 
+  group('error paths', () {
+    test('invalid --port, --url, --timeout and --token-env', () async {
+      expect(
+        (await run(['check-config', '--port', 'abc'])).$1,
+        ExitCodes.config,
+      );
+      for (final command in ['stats', 'health', 'setup-client']) {
+        expect(
+          (await run([command, '--url', 'not a url'])).$1,
+          ExitCodes.usage,
+          reason: command,
+        );
+        expect(
+          (await run([command, '--timeout', 'soon'])).$1,
+          ExitCodes.usage,
+          reason: command,
+        );
+      }
+      expect(
+        (await run(['setup-client', '--token-env', 'BAD-NAME'])).$1,
+        ExitCodes.usage,
+      );
+    });
+
+    test('commands report an unreachable relay', () async {
+      final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final url = 'http://127.0.0.1:${socket.port}/';
+      await socket.close();
+      for (final command in ['stats', 'setup-client']) {
+        final (code, _, err) = await run([
+          command,
+          '--url',
+          url,
+          '--timeout',
+          '2s',
+        ]);
+        expect(code, ExitCodes.unavailable, reason: command);
+        expect(err, contains('Cannot reach'));
+      }
+    });
+
+    test('serve reports a busy port and a cache identity conflict', () async {
+      final busy = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(busy.close);
+      final config = writeConfig('''
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+''');
+      final cacheDir = p.join(dir.path, 'cache');
+      final (busyCode, _, busyErr) = await run([
+        '-c',
+        config.path,
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '${busy.port}',
+        '--cache-dir',
+        cacheDir,
+      ]);
+      expect(busyCode, ExitCodes.unavailable);
+      expect(busyErr, contains('Cannot listen'));
+
+      // The cache now records "main" as this upstream; point it elsewhere.
+      final moved = writeConfig('''
+upstreams:
+  - id: main
+    url: https://elsewhere.example.com/
+''');
+      final (code, _, err) = await run([
+        '-c',
+        moved.path,
+        '--port',
+        '0',
+        '--cache-dir',
+        cacheDir,
+      ]);
+      expect(code, ExitCodes.config);
+      expect(err, contains('new id'));
+    });
+
+    test('stats needing an admin token, and an unhealthy relay', () async {
+      final fake = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => fake.close(force: true));
+      fake.listen((request) {
+        final health = request.uri.path.endsWith('health');
+        request.response
+          ..statusCode = health ? 503 : 401
+          ..headers.contentType = ContentType.json
+          ..write(
+            health
+                ? '{"status": "degraded", "cache_writable": false}'
+                : '{"error": {"code": "MissingAuthentication", "message": "token please"}}',
+          )
+          ..close();
+      });
+      final url = 'http://127.0.0.1:${fake.port}/';
+      final (statsCode, _, statsErr) = await run(['stats', '--url', url]);
+      expect(statsCode, ExitCodes.failure);
+      expect(statsErr, contains('token please'));
+      final (healthCode, _, healthErr) = await run(['health', '--url', url]);
+      expect(healthCode, ExitCodes.failure);
+      expect(healthErr, contains('cache not writable'));
+    });
+
+    test('serve logs requests at debug level, with secrets redacted', () async {
+      upstream.publish('alpha', '1.0.0');
+      final config = writeConfig('''
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+    auth:
+      token_env: SECRET_UPSTREAM_TOKEN
+''');
+      final stop = Completer<void>();
+      final started = Completer<PubRelayServer>();
+      final out = StringBuffer();
+      final err = StringBuffer();
+      final serving = runCli(
+        [
+          '-c',
+          config.path,
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '0',
+          '--cache-dir',
+          p.join(dir.path, 'cache'),
+          '--log-level',
+          'debug',
+        ],
+        out: out,
+        err: err,
+        environment: {'SECRET_UPSTREAM_TOKEN': 'super-secret-upstream'},
+        onServerStarted: started.complete,
+        stopSignal: stop.future,
+      );
+      final server = await started.future;
+      await HttpClient()
+          .getUrl(server.localUrl.resolve('api/packages/alpha'))
+          .then((r) => r.close())
+          .then((r) => r.drain<void>());
+      stop.complete();
+      expect(await serving, ExitCodes.ok);
+      expect('$err', contains('/api/packages/alpha 200 MISS'));
+      expect('$out$err', isNot(contains('super-secret-upstream')));
+      expect('$out', contains('token from env:SECRET_UPSTREAM_TOKEN'));
+    });
+
+    test('check-config describes git sources, views and passthrough', () async {
+      final config = writeConfig('''
+git:
+  sources:
+    - id: hub
+      url: https://github.com/
+      repositories: [acme/*]
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+  - id: private
+    url: https://pub.internal.example.com/
+    auth: {mode: passthrough}
+  - id: acme
+    git:
+      source: hub
+      packages: {acme_core: acme/acme_core}
+      convention: {repository: "acme/{{package}}", names: ["acme_*"]}
+routes:
+  - prefix: /
+    upstreams: [acme, pub-dev]
+  - prefix: /private/
+    upstream: private
+''');
+      final (code, out, _) = await run(['check-config', '-c', config.path]);
+      expect(code, ExitCodes.ok);
+      expect(
+        out,
+        contains('git packages from "hub" (owns: acme_core, acme_*)'),
+      );
+      expect(out, contains('client token passthrough'));
+      expect(out, contains('Git sources'));
+    });
+  });
+
   test('health fails when nothing is listening', () async {
     final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final port = socket.port;

@@ -539,6 +539,37 @@ server:
       );
     });
 
+    test('X-Forwarded-Prefix mounts the relay under a sub-path', () async {
+      public.publish('alpha', '1.0.0');
+      final relay = await RelayHarness.start('''
+upstreams:
+${upstreamYaml('main', public.url)}
+server:
+  trust_proxy_headers: true
+''');
+      final listing = await relay.get(
+        'api/packages/alpha',
+        headers: {
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'relay.example.com',
+          'x-forwarded-prefix': '/mirror',
+        },
+      );
+      expect(
+        ((listing.json as Map)['latest'] as Map)['archive_url'],
+        'https://relay.example.com/mirror/packages/alpha/versions/1.0.0.tar.gz',
+      );
+      final invalid = await relay.get(
+        'api/packages/alpha',
+        headers: {'x-forwarded-prefix': '/bad prefix?x'},
+      );
+      expect(
+        ((invalid.json as Map)['latest'] as Map)['archive_url'],
+        startsWith(relay.url.toString()),
+        reason: 'an invalid prefix is ignored',
+      );
+    });
+
     test('a malformed Host header is not echoed into URLs', () async {
       public.publish('alpha', '1.0.0');
       final relay = await RelayHarness.start('''

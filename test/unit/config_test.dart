@@ -349,6 +349,143 @@ routes:
       expect(problems, contains(contains('no upstream has id "nope"')));
     });
 
+    group('reports', () {
+      const pubDev = '''
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+''';
+      const gitSource = '''
+git:
+  sources:
+    - id: hub
+      url: https://github.com/
+      repositories: [acme/*]
+''';
+      // Each case: a broken configuration and a fragment of the problem it
+      // must report.
+      final cases = <String, String>{
+        '<root>: must be a mapping': '[1, 2]',
+        'must be a list': 'upstreams: {a: 1}',
+        'upstreams[0].id: is required': 'upstreams:\n  - url: https://pub.dev',
+        'upstreams[0].url: is required': 'upstreams:\n  - id: main',
+        'must not have a query':
+            'upstreams:\n  - id: main\n    url: https://pub.dev/?x=1',
+        'must be a list of host names':
+            'upstreams:\n  - id: main\n    url: https://pub.dev\n    allowed_hosts: x',
+        'invalid host':
+            'upstreams:\n  - id: main\n    url: https://pub.dev\n    allowed_hosts: ["a/b"]',
+        'unknown mode':
+            'upstreams:\n  - id: main\n    url: https://pub.dev\n    auth: {mode: magic}',
+        'only used with mode: token':
+            'upstreams:\n  - id: main\n    url: https://pub.dev\n    auth: {mode: none, token_env: X}',
+        'use only one of':
+            'upstreams:\n  - id: main\n    url: https://pub.dev\n    auth: {token_env: X, token_file: f}',
+        'needs one of token_env or token_file':
+            'auth:\n  tokens:\n    - name: a',
+        'cannot read': 'auth:\n  tokens:\n    - token_file: /nonexistent/token',
+        'duplicate token name':
+            'auth:\n  tokens:\n    - {name: a, token_env: T}\n    - {name: a, token_env: T}',
+        'no upstream or git source has id':
+            'auth:\n  tokens:\n    - {token_env: T, upstreams: [nope]}',
+        'must be a list of upstream ids':
+            'auth:\n  tokens:\n    - {token_env: T, upstreams: x}',
+        'auth.tokens: must be a list': 'auth:\n  tokens: x',
+        'must be a list of CIDRs': 'security:\n  allowed_networks: x',
+        'default_upstream: no upstream': '${pubDev}default_upstream: nope',
+        'routes: must be a list': '${pubDev}routes: x',
+        'prefix: is required': '${pubDev}routes:\n  - upstream: pub-dev',
+        'exactly one of upstream or upstreams':
+            '${pubDev}routes:\n  - {prefix: /a/, upstream: pub-dev, upstreams: [pub-dev]}',
+        'non-empty list of ids':
+            '${pubDev}routes:\n  - {prefix: /a/, upstreams: []}',
+        'lists an id twice':
+            '${pubDev}routes:\n  - {prefix: /a/, upstreams: [pub-dev, pub-dev]}',
+        'duplicate route prefix':
+            '${pubDev}routes:\n  - {prefix: /a/, upstream: pub-dev}\n  - {prefix: a, upstream: pub-dev}',
+        'public_url: must not have a query':
+            'server:\n  public_url: https://r.example.com/?q',
+        'must be a string': 'server:\n  host: [1]',
+        'must be true or false': 'server:\n  trust_proxy_headers: maybe',
+        'is not a size': 'cache:\n  max_archive_size: huge',
+        'unknown level': 'logging:\n  level: loud',
+        'git.sources: must be a list': 'git:\n  sources: x',
+        'git.sources[0].id: is required':
+            'git:\n  sources:\n    - {url: https://github.com/, repositories: [a/*]}',
+        'git.sources[0].url: is required':
+            'git:\n  sources:\n    - {id: hub, repositories: [a/*]}',
+        'must be a plain base URL':
+            'git:\n  sources:\n    - {id: hub, url: "https://github.com/?x", repositories: [a/*]}',
+        'must list at least one repository pattern':
+            'git:\n  sources:\n    - {id: hub, url: https://github.com/}',
+        'duplicate git source id':
+            'git:\n  sources:\n    - {id: hub, url: https://github.com/, repositories: [a/*]}\n'
+            '    - {id: hub, url: https://github.com/, repositories: [a/*]}',
+        'also an upstream id':
+            '${gitSource}upstreams:\n  - id: hub\n    url: https://pub.dev',
+        'source: is required':
+            '${gitSource}upstreams:\n  - id: v\n    git: {packages: {a: acme/a}}',
+        'must map package names':
+            '${gitSource}upstreams:\n  - id: v\n    git: {source: hub, packages: [x]}',
+        'invalid package name':
+            '${gitSource}upstreams:\n  - id: v\n    git: {source: hub, packages: {Bad: acme/a}}',
+        'repository: is required':
+            '${gitSource}upstreams:\n  - id: v\n    git: {source: hub, packages: {a: {path: x}}}',
+        'invalid repository':
+            '${gitSource}upstreams:\n  - id: v\n    git: {source: hub, packages: {a: "acme/../x"}}',
+        'invalid path':
+            '${gitSource}upstreams:\n  - id: v\n    git: {source: hub, packages: {a: {repository: acme/a, path: "../x"}}}',
+        'must be a list of branch names':
+            '${gitSource}upstreams:\n  - id: v\n    git: {source: hub, packages: {a: acme/a}, snapshot_branches: main}',
+        'invalid branch':
+            '${gitSource}upstreams:\n  - id: v\n    git: {source: hub, packages: {a: acme/a}, snapshot_branches: ["a..b"]}',
+        'must be a template with {{package}}':
+            '${gitSource}upstreams:\n  - id: v\n    git: {source: hub, convention: {repository: acme/x, names: [a]}}',
+        'duplicate upstream id':
+            '${gitSource}upstreams:\n  - id: v\n    git: {source: hub, packages: {a: acme/a}}\n'
+            '  - id: v\n    git: {source: hub, packages: {b: acme/b}}',
+      };
+      for (final MapEntry(key: fragment, value: yaml) in cases.entries) {
+        test(fragment, () {
+          expect(problemsOf(yaml), contains(contains(fragment)), reason: yaml);
+        });
+      }
+
+      test('--port out of range', () {
+        expect(
+          () => parseRelayConfig(
+            '',
+            environment: const {},
+            overrides: const ConfigOverrides(port: 70000),
+          ),
+          throwsA(
+            isA<ConfigException>().having(
+              (e) => e.problems,
+              'problems',
+              contains(contains('--port')),
+            ),
+          ),
+        );
+      });
+
+      test('an empty token file', () async {
+        final dir = await Directory.systemTemp.createTemp('token_');
+        addTearDown(() => dir.delete(recursive: true));
+        final file = File(p.join(dir.path, 'empty'))..writeAsStringSync('\n');
+        expect(
+          problemsOf('auth:\n  tokens:\n    - token_file: ${file.path}'),
+          contains(contains('is empty')),
+        );
+      });
+    });
+
+    test('log level names', () {
+      expect(parseLogLevel('error'), Level.SEVERE);
+      expect(parseLogLevel('off'), Level.OFF);
+      expect(parseLogLevel('warn'), Level.WARNING);
+      expect(parseLogLevel('nope'), isNull);
+    });
+
     test('auth.required without tokens is refused', () {
       expect(
         problemsOf('''
