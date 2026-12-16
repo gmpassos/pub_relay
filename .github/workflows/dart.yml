@@ -1,0 +1,124 @@
+name: Dart CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+      - name: Dart version
+        run: |
+          dart --version
+          uname -a
+      - name: Install dependencies
+        run: dart pub get
+      - name: dart format
+        run: dart format -o none --set-exit-if-changed .
+      - name: dart analyze
+        run: dart analyze --fatal-infos --fatal-warnings .
+      - name: dependency_validator
+        run: dart run dependency_validator
+      - name: dart doc
+        run: dart doc --dry-run
+      - name: dart pub publish --dry-run
+        run: dart pub publish --dry-run
+
+  # The full suite on Linux: unit tests, integration tests against local mock
+  # repositories, and a real `dart pub get` through the relay (tag
+  # dart-client). Coverage is uploaded to Codecov.
+  test_vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+      - name: Dart version
+        run: |
+          dart --version
+          uname -a
+      - name: Install dependencies
+        run: dart pub get
+      - name: Run tests (VM)
+        run: dart test --platform vm --coverage=./coverage
+      - name: Generate coverage report
+        run: |
+          dart pub global activate coverage
+          dart pub global run coverage:format_coverage --packages=.dart_tool/package_config.json --report-on=lib --lcov -o ./coverage/lcov.info -i ./coverage
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        with:
+          directory: ./coverage/
+          flags: unittests
+          env_vars: OS,DART
+          fail_ci_if_error: false
+          verbose: true
+
+  # Filesystem behaviour (atomic renames, case-insensitive paths, file
+  # locking) and the real `dart pub get` differ per OS, so the suite also runs
+  # on macOS and Windows.
+  test_other_os:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+      - name: Install dependencies
+        run: dart pub get
+      - name: Run tests
+        run: dart test
+
+  # Compiles the native executable, as servers deploy it, and checks it
+  # starts, answers health checks and validates the example configuration.
+  executable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+      - name: Install dependencies
+        run: dart pub get
+      - name: Compile
+        run: dart compile exe bin/pub_relay.dart -o pub_relay
+      - name: Version
+        run: ./pub_relay --version
+      - name: Validate the example configuration
+        run: |
+          mkdir -p example/secrets
+          echo "public-only-token-0123456789" > example/secrets/public_only.token
+          ONEPUB_TOKEN=dummy \
+          PUB_RELAY_CI_TOKEN=ci-token-0123456789abcdef \
+          PUB_RELAY_ADMIN_TOKEN=admin-token-0123456789abcdef \
+            ./pub_relay check-config -c example/pub_relay.yaml
+      - name: Serve and check health
+        run: |
+          ./pub_relay serve --host 127.0.0.1 --port 8080 --cache-dir "$RUNNER_TEMP/cache" &
+          for i in $(seq 1 30); do
+            ./pub_relay health --url http://127.0.0.1:8080 && exit 0
+            sleep 1
+          done
+          exit 1
+
+  # One smoke test against the real pub.dev, so a pub.dev API change is
+  # noticed.
+  live_pub_dev:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+      - name: Install dependencies
+        run: dart pub get
+      - name: Live pub.dev smoke test
+        run: dart test -t network --run-skipped

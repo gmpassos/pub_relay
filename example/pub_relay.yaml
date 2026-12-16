@@ -1,0 +1,122 @@
+# pub_relay configuration example: pub.dev as the default repository, a
+# OnePub organization and a private hosted repository side by side.
+#
+# Validate it with:   dart run pub_relay check-config -c example/pub_relay.yaml
+# Run it with:        dart run pub_relay serve -c example/pub_relay.yaml
+#
+# Durations: 500ms, 30s, 10m, 2h, 1d. Sizes: 4096, 64KB, 256MB, 1GiB.
+# Relative paths resolve against this file's directory.
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  # The URL clients use to reach the relay. Rewritten archive URLs are built
+  # from it. Without it, each request's Host header is used.
+  # public_url: https://pub-relay.example.com
+  # Trust X-Forwarded-Proto/-Host/-Prefix/-For. Enable ONLY behind a reverse
+  # proxy that sets (and overwrites) these headers.
+  trust_proxy_headers: false
+  max_request_body: 64KB
+  max_url_length: 4096
+
+cache:
+  # Persistent cache. Keep it on a volume that survives restarts.
+  directory: .pub_relay_cache
+  # Defaults for every upstream (each may override them under `cache:`).
+  metadata_ttl: 10m       # How long a package listing is reused unchanged.
+  negative_ttl: 1m        # How long "package not found" is remembered.
+  stale_if_error: 0s      # Serve expired listings this long while the upstream fails (0 = never).
+  verify_on_read: true    # Re-hash cached archives (once per change) before serving.
+  max_archive_size: 512MB
+  max_metadata_size: 64MB
+
+logging:
+  level: info             # all, debug, info, warning, error, off
+
+# Which upstream answers on "/" (so plain PUB_HOSTED_URL works). Defaults to
+# the upstream with id "pub-dev", else the first one.
+default_upstream: pub-dev
+
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+    # pub.dev's archive hosts (pub.dev, pub.dartlang.org,
+    # storage.googleapis.com) are allowed automatically.
+    max_connections: 32
+    timeouts:
+      connect: 10s
+      response: 30s
+      idle: 30s
+    retry:
+      max_attempts: 3
+      initial_delay: 200ms
+      max_delay: 5s
+
+  - id: onepub
+    # Your OnePub organization's hosted URL (from `onepub export`).
+    url: https://onepub.dev/api/soaddavuhn/
+    auth:
+      # The relay holds one OnePub token (a CI/service token) and uses it for
+      # every client allowed on this route.
+      mode: token
+      token_env: ONEPUB_TOKEN
+    cache:
+      metadata_ttl: 2m      # Private packages change more often.
+
+  - id: internal
+    url: https://pub.internal.example.com/
+    # Hosts besides the URL's own that archive downloads may use (exact
+    # names or "*.domain" wildcards).
+    allowed_hosts:
+      - artifacts.internal.example.com
+    auth:
+      # Each client's own token (from `dart pub token add`) is forwarded.
+      # Cached archives are still shared, but every credential must first be
+      # accepted by the upstream for that package.
+      mode: passthrough
+      auth_cache_ttl: 60s
+
+# Path prefixes for the upstreams. Without this section, every upstream
+# other than the default is served at /<id>/. A hosted dependency then uses
+# the relay URL plus the prefix:
+#
+#   dependencies:
+#     message_hub:
+#       hosted: https://pub-relay.example.com/onepub/
+#       version: ^2.0.1
+routes:
+  - prefix: /
+    upstream: pub-dev
+  - prefix: /onepub/
+    upstream: onepub
+  - prefix: /internal/
+    upstream: internal
+
+# Authentication of clients to the relay itself.
+auth:
+  # When true, every request (except on passthrough routes, where the
+  # upstream decides) needs one of the tokens below. Defaults to true when
+  # tokens are listed.
+  required: true
+  tokens:
+    - name: ci
+      token_env: PUB_RELAY_CI_TOKEN
+    - name: public-only
+      token_file: secrets/public_only.token
+      upstreams: [pub-dev]       # May only use these upstreams.
+    - name: ops
+      token_env: PUB_RELAY_ADMIN_TOKEN
+      admin: true                # May read /-/stats and /-/metrics.
+
+security:
+  # Client networks allowed to connect (empty = everyone).
+  allowed_networks:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 127.0.0.1/32
+    - ::1/128
+  # Require an admin token for /-/stats and /-/metrics. /-/health is always open.
+  stats_require_admin: true
+  # Refuse `token:` values written in this file (use token_env/token_file).
+  allow_inline_secrets: false
