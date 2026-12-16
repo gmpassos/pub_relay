@@ -344,23 +344,34 @@ class GitHttpHandler {
     }
   }
 
-  /// Reads the request body, decoding gzip as a stream so the limit applies
-  /// to the *decoded* size while decoding (a small compressed body could
-  /// otherwise expand without bound in memory).
+  /// Reads the request body, decoding gzip incrementally with the limit
+  /// applied to the *decoded* size (a small compressed body could otherwise
+  /// expand without bound in memory).
+  ///
+  /// Past the limit, decoded output is discarded but the raw body is still
+  /// drained (it is bounded by the same limit), so the client receives the
+  /// 413 instead of a connection reset.
   Future<Uint8List> _readBody(HttpRequest request) async {
     final encoding = request.headers.value(HttpHeaders.contentEncodingHeader);
     final gzipped = encoding != null && encoding.toLowerCase().contains('gzip');
-    final Stream<List<int>> body = gzipped
-        ? gzip.decoder.bind(request)
-        : request;
-    final builder = BytesBuilder(copy: false);
-    await for (final chunk in body) {
-      builder.add(chunk);
-      // Breaking out of the loop cancels the subscription, which stops
-      // decoding and reading.
-      if (builder.length > maxUploadPackRequestBytes) throw _TooLarge();
+    final output = _LimitedSink(maxUploadPackRequestBytes);
+    final ByteConversionSink input = gzipped
+        ? gzip.decoder.startChunkedConversion(output)
+        : ByteConversionSink.from(output);
+    var raw = 0;
+    var rawTooLarge = false;
+    await for (final chunk in request) {
+      raw += chunk.length;
+      if (raw > maxUploadPackRequestBytes) {
+        rawTooLarge = true;
+        break; // Stop reading a body that is too large even compressed.
+      }
+      if (!output.overflowed) input.add(chunk);
     }
-    return builder.takeBytes();
+    if (rawTooLarge || output.overflowed) throw _TooLarge();
+    input.close();
+    if (output.overflowed) throw _TooLarge();
+    return output.bytes.takeBytes();
   }
 
   static Future<void> _plain(
@@ -377,6 +388,30 @@ class GitHttpHandler {
 }
 
 class _TooLarge implements Exception {}
+
+/// Collects bytes up to [limit]; beyond it, sets [overflowed] and discards
+/// further data (used by `_readBody`).
+class _LimitedSink implements Sink<List<int>> {
+  final int limit;
+  final BytesBuilder bytes = BytesBuilder(copy: false);
+  bool overflowed = false;
+
+  _LimitedSink(this.limit);
+
+  @override
+  void add(List<int> data) {
+    if (overflowed) return;
+    if (bytes.length + data.length > limit) {
+      overflowed = true;
+      bytes.clear();
+      return;
+    }
+    bytes.add(data);
+  }
+
+  @override
+  void close() {}
+}
 
 /// A pkt-line carrying [text].
 List<int> _pktLine(String text) {

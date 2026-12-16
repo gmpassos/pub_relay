@@ -22,6 +22,7 @@ void main() {
   late WorkingRepo repo;
   late TestGit client;
   late Directory clientDir;
+  var cloneCount = 0;
 
   setUp(() async {
     host = await MockGitHost.start();
@@ -56,7 +57,9 @@ $extra''';
   }) async {
     final target = p.join(
       clientDir.path,
-      'clone-${DateTime.now().microsecondsSinceEpoch}',
+      // A counter, not a timestamp: Windows' clock is too coarse to keep
+      // concurrent clones apart.
+      'clone-${cloneCount++}',
     );
     await client([
       if (header != null) ...['-c', 'http.extraHeader=$header'],

@@ -11,7 +11,8 @@ import 'package:test/test.dart';
 import 'package:yaml/yaml.dart';
 
 void main() {
-  final readme = File('README.md').readAsStringSync();
+  // Windows checkouts may convert line endings to CRLF.
+  final readme = File('README.md').readAsStringSync().replaceAll('\r\n', '\n');
   final start = readme.indexOf('## Configuration examples');
   final end = readme.indexOf('\n## ', start + 1);
   final section = readme.substring(start, end);
