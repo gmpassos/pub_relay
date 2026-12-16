@@ -129,12 +129,27 @@ class MockUpstream {
   /// Gzip listings (with the compressed Content-Length), as pub.dev does.
   bool gzipListings = true;
 
+  /// Answer a wrong token with 404 instead of 403, as repositories that hide
+  /// private packages from unauthorized users do.
+  bool hideUnauthorizedAs404 = false;
+
+  /// Send archives gzip-encoded in transit (`Content-Encoding: gzip` over
+  /// the .tar.gz), like nginx with octet-stream in `gzip_types`.
+  bool gzipArchiveTransfer = false;
+
   /// Archive URLs in listings are served from this other mock (to test
   /// cross-host archive storage); null serves them here.
   MockUpstream? archiveHost;
 
-  MockUpstream._(this._server, this.basePath) {
-    _server.listen(_handle);
+  MockUpstream._(this._server, this.basePath) : port = _server.port {
+    _server.listen((request) {
+      _handle(request).catchError((Object e) {
+        // A handler still running when the test closed the mock (e.g. one
+        // waiting out an injected delay) may fail writing to the dead
+        // connection; that is expected then. Otherwise it is a mock bug.
+        if (!_closed) throw e;
+      });
+    });
   }
 
   static Future<MockUpstream> start({String basePath = '/'}) async {
@@ -142,12 +157,19 @@ class MockUpstream {
     return MockUpstream._(server, basePath);
   }
 
+  /// The port, kept after [close] (HttpServer.port throws once closed, and
+  /// delayed handlers still build URLs from it).
+  final int port;
+
+  bool _closed = false;
+
   /// The hosted URL of this repository.
-  Uri get url => Uri.parse('http://127.0.0.1:${_server.port}$basePath');
+  Uri get url => Uri.parse('http://127.0.0.1:$port$basePath');
 
-  int get port => _server.port;
-
-  Future<void> close() => _server.close(force: true);
+  Future<void> close() {
+    _closed = true;
+    return _server.close(force: true);
+  }
 
   /// Publishes [package] [version] and returns it.
   MockVersion publish(
@@ -271,7 +293,7 @@ class MockUpstream {
         return;
       }
       if (!tokens.contains(header.replaceFirst('Bearer ', ''))) {
-        response.statusCode = 403;
+        response.statusCode = hideUnauthorizedAs404 ? 404 : 403;
         await response.close();
         return;
       }
@@ -385,6 +407,15 @@ class MockUpstream {
       return;
     }
     response.headers.contentType = ContentType('application', 'octet-stream');
+    if (gzipArchiveTransfer) {
+      final encoded = gzip.encode(entry.archive);
+      response.headers
+        ..set('content-encoding', 'gzip')
+        ..contentLength = encoded.length;
+      response.add(encoded);
+      await response.close();
+      return;
+    }
     response.contentLength = entry.archive.length;
     if (corruptArchiveResponses > 0) {
       corruptArchiveResponses--;

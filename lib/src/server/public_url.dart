@@ -63,13 +63,28 @@ Uri routeBaseUrl(Uri publicBase, String routePrefix) =>
     publicBase.replace(path: '${publicBase.path}${routePrefix.substring(1)}');
 
 /// The client address used for network restrictions: the socket peer, or
-/// with `trust_proxy_headers` the first `X-Forwarded-For` entry.
+/// with `trust_proxy_headers` the **last** `X-Forwarded-For` entry.
+///
+/// Proxies append the address of the peer they received the request from
+/// to the end of `X-Forwarded-For` (nginx's `$proxy_add_x_forwarded_for`,
+/// cloud load balancers). Earlier entries were sent by the client and can be
+/// forged, so only the entry added by the trusted proxy in front of the
+/// relay is used. Repeated header lines are treated as one list.
 InternetAddress? clientAddress(HttpRequest request, ServerConfig config) {
   if (config.trustProxyHeaders) {
-    final forwarded = _first(request.headers.value('x-forwarded-for'));
-    if (forwarded != null) {
-      final parsed = InternetAddress.tryParse(forwarded);
-      if (parsed != null) return parsed;
+    final lines = request.headers['x-forwarded-for'];
+    if (lines != null && lines.isNotEmpty) {
+      final entries = lines
+          .expand((line) => line.split(','))
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      if (entries.isNotEmpty) {
+        // An unparsable last entry yields null, which denies access when
+        // networks are restricted, rather than falling back to the proxy's
+        // own (likely allowed) address.
+        return InternetAddress.tryParse(entries.last);
+      }
     }
   }
   return request.connectionInfo?.remoteAddress;

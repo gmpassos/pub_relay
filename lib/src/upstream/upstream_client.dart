@@ -254,11 +254,19 @@ class UpstreamClient {
         continue;
       }
 
-      // With autoUncompress, a gzip-encoded body is decoded on the fly but
-      // `contentLength` still reports the *encoded* size, so it cannot be
-      // compared with the decoded bytes: treat the length as unknown.
-      // (Archives are served without Content-Encoding, so their length is
-      // still checked.)
+      // With autoUncompress, a body with `Content-Encoding: gzip` is decoded
+      // on the fly, but `contentLength` still reports the *encoded* size,
+      // so it cannot be compared with the decoded bytes: treat the length as
+      // unknown. A truncated encoded body still fails, as a gzip decoding
+      // error.
+      //
+      // Archives are decoded the same way on purpose: pub's own HTTP client
+      // (dart:io with autoUncompress) does exactly this, so the relay stores
+      // the very bytes pub would get from the upstream directly, and the
+      // published archive_sha256 is checked against those. A server that
+      // gzips a .tar.gz on the fly (nginx `gzip_types` covering
+      // octet-stream) yields the original archive. Most archive servers send
+      // no Content-Encoding, and then the length is checked too.
       final encoding = response.headers.value(
         HttpHeaders.contentEncodingHeader,
       );

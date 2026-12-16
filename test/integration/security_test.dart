@@ -4,6 +4,8 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:path/path.dart' as p;
+
 import 'package:test/test.dart';
 
 import '../support/mock_upstream.dart';
@@ -224,6 +226,44 @@ ${upstreamYaml('acme', private.url, extra: '''
       },
     );
 
+    test(
+      'a 404 for one credential does not hide the package from others',
+      () async {
+        final v = private.publish('closed', '1.0.0');
+        private.packageTokens['closed'] = {'alice-token'};
+        private.hideUnauthorizedAs404 = true;
+        final relay = await startRelay();
+
+        // Alice is authorized (and remembered for auth_cache_ttl).
+        expect(
+          (await relay.get(
+            'acme/api/packages/closed',
+            headers: bearer('alice-token'),
+          )).status,
+          200,
+        );
+        // Bob is told the package does not exist...
+        expect(
+          (await relay.get(
+            'acme/api/packages/closed',
+            headers: bearer('bob-token'),
+          )).status,
+          404,
+        );
+        // ...which must not replace the cached listing Alice relies on.
+        final stored = File(
+          p.join(relay.cacheDir.path, 'acme', 'metadata', 'closed.json'),
+        ).readAsStringSync();
+        expect(jsonDecode(stored), containsPair('status', 200));
+        final archive = await relay.get(
+          'acme/packages/closed/versions/1.0.0.tar.gz',
+          headers: bearer('alice-token'),
+        );
+        expect(archive.status, 200);
+        expect(archive.body, v.archive);
+      },
+    );
+
     test('authorization is reused within auth_cache_ttl', () async {
       private.publish('closed', '1.0.0');
       private.requiredToken = 'alice-token';
@@ -409,6 +449,29 @@ security:
 ''',
       );
       expect((await allowed.get('api/packages/alpha')).status, 200);
+    });
+
+    test('with trusted proxies, only the proxy-added address counts', () async {
+      public.publish('alpha', '1.0.0');
+      final relay = await startRelay(
+        security: '''
+  trust_proxy_headers: true
+security:
+  allowed_networks: [10.0.0.0/8]
+''',
+      );
+      // A forged first entry, then the real client address the proxy
+      // appended.
+      final forged = await relay.get(
+        'api/packages/alpha',
+        headers: {'x-forwarded-for': '10.1.2.3, 203.0.113.7'},
+      );
+      expect(forged.status, 403);
+      final allowed = await relay.get(
+        'api/packages/alpha',
+        headers: {'x-forwarded-for': '203.0.113.7, 10.1.2.3'},
+      );
+      expect(allowed.status, 200);
     });
 
     test(

@@ -103,9 +103,11 @@ upstreams:
       expect(config.security.tokens[2].admin, isTrue);
       expect(config.security.allowedNetworks, hasLength(5));
       // Relative cache directory resolves against the config file.
+      // (p.equals: Windows paths compare case-insensitively.)
       expect(
-        config.cache.directory,
-        p.join(p.canonicalize(dir.path), '.pub_relay_cache'),
+        p.equals(config.cache.directory, p.join(dir.path, '.pub_relay_cache')),
+        isTrue,
+        reason: config.cache.directory,
       );
     });
 
@@ -134,7 +136,9 @@ logging:
         config.server.publicUrl.toString(),
         'https://relay.example.com/sub/',
       );
-      expect(config.cache.directory, p.normalize('/tmp/x'));
+      // Absolute on every platform (on Windows "/tmp/x" gains the current
+      // drive).
+      expect(config.cache.directory, p.normalize(p.absolute('/tmp/x')));
     });
 
     test('durations and sizes are parsed', () {

@@ -402,9 +402,16 @@ class MetadataCache {
         if (status == 404 || status == 410) {
           await response.body.drain<void>();
           final entry = MetadataEntry(status: 404, fetchedAt: _now());
-          await _save(key, entry);
           final result = MetadataResult(entry, CacheOutcome.miss, null, null);
-          _remember(key, result);
+          // In passthrough mode a 404 may only mean "not visible with this
+          // credential" (repositories often hide private packages that
+          // way). It is answered to this client only and never cached:
+          // caching it under the shared key would replace another client's
+          // valid listing.
+          if (upstream.auth.mode != UpstreamAuthMode.passthrough) {
+            await _save(key, entry);
+            _remember(key, result);
+          }
           return result;
         }
         if (status != 200) {

@@ -11,3 +11,7 @@ pubspec.lock
 
 # Test coverage output (CI: dart test --coverage).
 coverage/
+
+# Token files referenced by example/pub_relay.yaml (`token_file:`). Never
+# commit or publish real secrets.
+example/secrets/

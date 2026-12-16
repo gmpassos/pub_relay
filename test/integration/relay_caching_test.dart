@@ -192,6 +192,16 @@ ${upstreamYaml('main', upstream.url, extra: cache)}
       expect(sha256.convert(second.body).toString(), v.sha256);
     });
 
+    test('archives gzip-encoded in transit are stored as the original '
+        'archive, as pub itself would receive it', () async {
+      final v = upstream.publish('alpha', '1.0.0');
+      upstream.gzipArchiveTransfer = true;
+      final relay = await startRelay();
+      final response = await relay.get('packages/alpha/versions/1.0.0.tar.gz');
+      expect(response.status, 200);
+      expect(response.body, v.archive);
+    });
+
     test('pub.dev style archive alias path works', () async {
       final v = upstream.publish('alpha', '1.0.0');
       final relay = await startRelay();
