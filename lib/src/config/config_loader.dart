@@ -63,6 +63,7 @@ RelayConfig loadRelayConfig(
   File file, {
   ConfigOverrides overrides = const ConfigOverrides(),
   Map<String, String>? environment,
+  String? defaultCacheDirectory,
 }) {
   if (!file.existsSync()) {
     throw ConfigException(['configuration file not found: ${file.path}']);
@@ -73,6 +74,7 @@ RelayConfig loadRelayConfig(
     baseDirectory: p.dirname(file.absolute.path),
     overrides: overrides,
     environment: environment,
+    defaultCacheDirectory: defaultCacheDirectory,
   );
 }
 
@@ -82,12 +84,19 @@ RelayConfig loadRelayConfig(
 /// [environment] defaults to [Platform.environment] and is where `token_env`
 /// values are looked up. [baseDirectory] (default: the current directory) is
 /// what relative paths in the file resolve against.
+///
+/// [defaultCacheDirectory] is the cache directory used when neither the
+/// text nor [overrides] set one; when `null`, `.pub_relay_cache` under
+/// [baseDirectory]. The CLI passes `<pub_relay home>/cache` for the
+/// configuration in the pub_relay home directory, and when there is no
+/// configuration file at all.
 RelayConfig parseRelayConfig(
   String yamlText, {
   Uri? sourceUrl,
   String? baseDirectory,
   ConfigOverrides overrides = const ConfigOverrides(),
   Map<String, String>? environment,
+  String? defaultCacheDirectory,
 }) {
   Object? document;
   try {
@@ -100,6 +109,7 @@ RelayConfig parseRelayConfig(
   final parser = _ConfigParser(
     environment: environment ?? Platform.environment,
     baseDirectory: baseDirectory ?? Directory.current.path,
+    defaultCacheDirectory: defaultCacheDirectory,
   );
   final config = parser.parse(document, overrides);
   if (parser.problems.isNotEmpty) throw ConfigException(parser.problems);
@@ -119,12 +129,21 @@ const Set<String> _reservedPrefixSegments = {'api', 'packages', '-'};
 class _ConfigParser {
   final Map<String, String> environment;
   final String baseDirectory;
+
+  /// Cache directory when the text and the overrides set none (see
+  /// [parseRelayConfig]).
+  final String? defaultCacheDirectory;
+
   final List<String> problems = [];
 
   /// Set from `security.allow_inline_secrets` before any secret is read.
   bool _allowInlineSecrets = false;
 
-  _ConfigParser({required this.environment, required this.baseDirectory});
+  _ConfigParser({
+    required this.environment,
+    required this.baseDirectory,
+    this.defaultCacheDirectory,
+  });
 
   RelayConfig? parse(Object? document, ConfigOverrides overrides) {
     final root = document == null ? <Object?, Object?>{} : _map(document, '');
@@ -215,9 +234,12 @@ class _ConfigParser {
   CacheConfig _parseCache(Map<Object?, Object?> map, ConfigOverrides o) {
     const path = 'cache';
     _checkKeys(map, path, {'directory', ..._cachePolicyKeys});
+    final configured = _string(map, 'directory', path);
     final directory =
         o.cacheDirectory ??
-        _resolvePath(_string(map, 'directory', path) ?? '.pub_relay_cache');
+        (configured != null ? _resolvePath(configured) : null) ??
+        defaultCacheDirectory ??
+        _resolvePath('.pub_relay_cache');
     return CacheConfig(
       directory: p.normalize(p.absolute(directory)),
       defaults: _parseCachePolicy(map, path, const CachePolicy()),

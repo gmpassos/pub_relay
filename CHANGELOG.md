@@ -55,3 +55,15 @@ Initial release.
 - **CLI.** `pub_relay serve` (the default), `check-config`, `stats` and
   `health`. Configuration comes from a YAML file with command-line
   overrides, and validation errors name the exact setting.
+- **Default configuration location.**
+  - The pub_relay home directory is `~/.pub_relay/` on macOS and Linux and
+    `%USERPROFILE%\pub_relay\` on Windows. `PUB_RELAY_HOME` overrides it.
+    When `HOME` is unset, as for a systemd system unit, the user's home
+    comes from the password database.
+  - Configuration lookup order: `--config`, `$PUB_RELAY_CONFIG`,
+    `./pub_relay.yaml`, then `<home>/pub_relay.yaml`, else built-in defaults
+    (pub.dev only).
+  - With the home configuration, or no configuration at all, the cache
+    defaults to `<home>/cache`.
+  - The startup banner and `check-config` print which configuration file
+    was used.

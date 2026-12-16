@@ -51,6 +51,114 @@ void main() {
     expect(out.trim(), 'pub_relay $pubRelayVersion');
   });
 
+  group('default configuration location', () {
+    late Directory home;
+
+    setUp(() {
+      home = Directory(p.join(dir.path, 'user'))..createSync();
+    });
+
+    test(
+      'uses ~/.pub_relay/pub_relay.yaml with its cache next to it',
+      () async {
+        // Windows uses %USERPROFILE%\pub_relay; the resolver is unit-tested
+        // for both layouts, this checks the CLI end to end.
+        final relayHome = Directory(
+          p.join(home.path, Platform.isWindows ? 'pub_relay' : '.pub_relay'),
+        )..createSync();
+        File(p.join(relayHome.path, 'pub_relay.yaml')).writeAsStringSync('''
+upstreams:
+  - id: from-home
+    url: ${upstream.url}
+    allow_http: true
+''');
+        final (code, out, err) = await run(
+          ['check-config'],
+          environment: {'HOME': home.path, 'USERPROFILE': home.path},
+        );
+        expect(code, ExitCodes.ok, reason: err);
+        expect(out, contains('→ from-home'));
+        expect(out, contains('(default location)'));
+        expect(out, contains(p.join(relayHome.path, 'cache')));
+      },
+    );
+
+    test('the home config uses the home cache however it is found', () async {
+      final custom = Directory(p.join(dir.path, 'custom'))..createSync();
+      final file = File(p.join(custom.path, 'pub_relay.yaml'))
+        ..writeAsStringSync('''
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+''');
+      final env = {pubRelayHomeEnvVar: custom.path};
+      final (byFlag, flagOut, _) = await run([
+        'check-config',
+        '-c',
+        file.path,
+      ], environment: env);
+      final (byEnv, envOut, _) = await run(
+        ['check-config'],
+        environment: {...env, 'PUB_RELAY_CONFIG': file.path},
+      );
+      expect([byFlag, byEnv], everyElement(ExitCodes.ok));
+      final homeCache = p.join(custom.path, 'cache');
+      expect(flagOut, contains(homeCache));
+      expect(envOut, contains(homeCache));
+    });
+
+    test('PUB_RELAY_HOME overrides the directory', () async {
+      final custom = Directory(p.join(dir.path, 'custom'))..createSync();
+      File(p.join(custom.path, 'pub_relay.yaml')).writeAsStringSync('''
+upstreams:
+  - id: custom
+    url: ${upstream.url}
+    allow_http: true
+''');
+      final (code, out, _) = await run(
+        ['check-config'],
+        environment: {'HOME': home.path, pubRelayHomeEnvVar: custom.path},
+      );
+      expect(code, ExitCodes.ok);
+      expect(out, contains('→ custom'));
+      expect(out, contains(p.join(custom.path, 'cache')));
+    });
+
+    test('without a config file the cache still goes to the home', () async {
+      final custom = p.join(dir.path, 'empty-home');
+      final (code, out, _) = await run(
+        ['check-config'],
+        environment: {pubRelayHomeEnvVar: custom},
+      );
+      expect(code, ExitCodes.ok);
+      expect(out, contains('built-in defaults'));
+      expect(out, contains(p.join(custom, 'cache')));
+    });
+
+    test('--config and an explicit cache.directory still win', () async {
+      final custom = Directory(p.join(dir.path, 'custom'))..createSync();
+      File(
+        p.join(custom.path, 'pub_relay.yaml'),
+      ).writeAsStringSync('upstreams: [{id: ignored, url: https://x.dev}]');
+      final config = writeConfig('''
+cache:
+  directory: my-cache
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+''');
+      final (code, out, _) = await run(
+        ['check-config', '-c', config.path],
+        environment: {pubRelayHomeEnvVar: custom.path},
+      );
+      expect(code, ExitCodes.ok);
+      expect(out, contains('→ main'));
+      expect(out, contains(p.join(dir.path, 'my-cache')));
+    });
+  });
+
   test('check-config accepts a valid file and summarizes it', () async {
     final config = writeConfig('''
 upstreams:

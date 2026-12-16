@@ -33,4 +33,6 @@ export 'src/server/relay_server.dart'
 export 'src/stats/relay_stats.dart';
 export 'src/util/ip_network.dart' show IpNetwork;
 export 'src/util/redactor.dart' show Redactor;
+export 'src/util/user_home.dart'
+    show configFileName, homeCacheDirName, pubRelayHome, pubRelayHomeEnvVar;
 export 'src/version.dart';

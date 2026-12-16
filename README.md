@@ -49,7 +49,7 @@ instead of on every build.
 
 ```bash
 dart pub global activate pub_relay
-pub_relay serve --port 8080 --cache-dir ~/.pub_relay_cache
+pub_relay serve --port 8080
 ```
 
 Then, in another shell:
@@ -61,7 +61,9 @@ pub_relay stats       # hits, misses, bandwidth saved
 ```
 
 Without a configuration file the relay serves pub.dev only, with sensible
-defaults.
+defaults, and caches in `~/.pub_relay/cache`. To configure it, put a
+`pub_relay.yaml` in `~/.pub_relay/` (`%USERPROFILE%\pub_relay\` on Windows).
+See [Where the configuration and cache live](#where-the-configuration-and-cache-live).
 
 ## Installation
 
@@ -118,14 +120,64 @@ You can install `pub_relay` in any of these ways:
 ```text
 pub_relay serve [options]          (also the default: `pub_relay [options]`)
 
--c, --config=<path>       YAML configuration file. Defaults to $PUB_RELAY_CONFIG,
-                          then ./pub_relay.yaml if it exists.
+-c, --config=<path>       YAML configuration file (see "Where the configuration
+                          and cache live" below).
     --host=<address>      Address to listen on (overrides server.host).
 -p, --port=<port>         Port to listen on (overrides server.port).
     --cache-dir=<path>    Cache directory (overrides cache.directory).
     --public-url=<url>    URL clients use to reach the relay (overrides server.public_url).
     --log-level=<level>   all, debug, info, warning, error, off.
 ```
+
+### Where the configuration and cache live
+
+The relay has a home directory:
+
+| Platform | pub_relay home |
+|---|---|
+| macOS, Linux | `~/.pub_relay/` |
+| Windows | `%USERPROFILE%\pub_relay\` |
+
+Set `PUB_RELAY_HOME` to use another directory. This is handy for a service
+account, for example `PUB_RELAY_HOME=/var/lib/pub_relay`.
+
+- On Windows the home is always under `USERPROFILE`, even when `HOME` is set
+  (as it is in Git Bash or MSYS).
+- When `HOME` is not set, as for a systemd system unit, the home directory
+  comes from the password database. It is used only if it exists and is not
+  a placeholder such as `/nonexistent`. Otherwise there is no pub_relay home,
+  and the cache defaults to `./.pub_relay_cache`.
+
+The relay uses the first configuration file it finds, in this order:
+
+1. `--config <path>`
+2. `$PUB_RELAY_CONFIG`
+3. `./pub_relay.yaml` in the current directory
+4. `<pub_relay home>/pub_relay.yaml`. This is the **default location**.
+5. None: built-in defaults that relay pub.dev only.
+
+The cache directory is chosen like this:
+
+- `--cache-dir` always wins, then `cache.directory` from the file. Relative
+  paths resolve against the file's directory.
+- If neither is set, the cache is **`<pub_relay home>/cache`** when the
+  configuration comes from the home directory, or when there is none at all.
+  A relay started from any working directory, for example by a service
+  manager, therefore always uses the same cache.
+- A configuration file found elsewhere (cases 1–3) that sets no
+  `cache.directory` keeps its cache in `.pub_relay_cache` next to the file.
+
+A typical server setup:
+
+```text
+~/.pub_relay/
+├── pub_relay.yaml      # configuration
+├── secrets/            # token_file targets (chmod 700)
+└── cache/              # created automatically
+```
+
+The startup banner and `check-config` both print which configuration was
+used (`Config: ~/.pub_relay/pub_relay.yaml (default location)`).
 
 Other commands:
 
@@ -139,6 +191,7 @@ At startup the relay prints its routes and the `PUB_HOSTED_URL` to use:
 
 ```text
 pub_relay 1.0.0
+  Config:      /home/relay/.pub_relay/pub_relay.yaml (default location)
   Listening:   http://0.0.0.0:8080/
   Public URL:  https://pub-relay.example.com/
   Cache:       /var/cache/pub_relay
@@ -286,7 +339,7 @@ typo is caught rather than silently ignored.
 | `server.trust_proxy_headers` | `false` | Honour `X-Forwarded-Proto/-Host/-Prefix/-For`. Enable only behind a proxy that sets them. |
 | `server.max_request_body` | `64KB` | Largest request body accepted. The relay is read-only. |
 | `server.max_url_length` | `4096` | Longest request URI accepted. |
-| `cache.directory` | `.pub_relay_cache` | Persistent cache root. |
+| `cache.directory` | `<pub_relay home>/cache` for the home configuration or no configuration; otherwise `.pub_relay_cache` next to the file | Persistent cache root. See [Where the configuration and cache live](#where-the-configuration-and-cache-live). |
 | `cache.metadata_ttl` | `10m` | How long a listing is reused before revalidating. |
 | `cache.negative_ttl` | `1m` | How long a "package not found" answer is remembered. |
 | `cache.stale_if_error` | `0s` | How long past its TTL a listing may be served while the upstream fails. `0` means never. |
