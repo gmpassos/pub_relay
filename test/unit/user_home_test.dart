@@ -34,6 +34,28 @@ void main() {
       );
     });
 
+    test('Windows prefers USERPROFILE over HOME (Git Bash, MSYS)', () {
+      expect(
+        pubRelayHome(
+          environment: {'HOME': r'D:\home\me', 'USERPROFILE': r'C:\Users\me'},
+          isWindows: true,
+        ),
+        r'C:\Users\me\pub_relay',
+      );
+    });
+
+    test('macOS and Linux ignore USERPROFILE', () {
+      expect(
+        resolveUserHome(
+          environment: {'USERPROFILE': '/somewhere'},
+          isWindows: false,
+          passwdPath: '/nonexistent',
+          procStatusPath: '/nonexistent',
+        ),
+        isNull,
+      );
+    });
+
     test('is null without any home directory', () {
       expect(pubRelayHome(environment: const {}, isWindows: true), isNull);
     });
@@ -48,9 +70,15 @@ void main() {
       passwd = File(p.join(dir.path, 'passwd'))
         ..writeAsStringSync(
           'root:x:0:0:root:/root:/bin/sh\n'
-          'relay:x:998:998::/var/lib/relay:/usr/sbin/nologin\n',
+          'relay:x:998:998::/var/lib/relay:/usr/sbin/nologin\n'
+          'nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n'
+          'www:x:33:33::/var/www:/usr/sbin/nologin\n',
         );
     });
+
+    // The password-database homes are fictional: treat them as existing
+    // unless a test says otherwise.
+    bool everyDirExists(String _) => true;
 
     test('looks the user up by name in the password database', () {
       expect(
@@ -59,6 +87,7 @@ void main() {
           isWindows: false,
           passwdPath: passwd.path,
           procStatusPath: '/nonexistent',
+          directoryExists: everyDirExists,
         ),
         '/var/lib/relay',
       );
@@ -73,8 +102,34 @@ void main() {
           isWindows: false,
           passwdPath: passwd.path,
           procStatusPath: status.path,
+          directoryExists: everyDirExists,
         ),
         '/var/lib/relay',
+      );
+    });
+
+    test('ignores placeholder and missing homes of system accounts', () {
+      expect(
+        resolveUserHome(
+          environment: {'USER': 'nobody'},
+          isWindows: false,
+          passwdPath: passwd.path,
+          procStatusPath: '/nonexistent',
+          directoryExists: everyDirExists,
+        ),
+        isNull,
+        reason: '/nonexistent is a placeholder',
+      );
+      expect(
+        resolveUserHome(
+          environment: {'USER': 'www'},
+          isWindows: false,
+          passwdPath: passwd.path,
+          procStatusPath: '/nonexistent',
+          directoryExists: (path) => false,
+        ),
+        isNull,
+        reason: 'a home that does not exist is not used',
       );
     });
 

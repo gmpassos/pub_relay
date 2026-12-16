@@ -83,6 +83,31 @@ upstreams:
       },
     );
 
+    test('the home config uses the home cache however it is found', () async {
+      final custom = Directory(p.join(dir.path, 'custom'))..createSync();
+      final file = File(p.join(custom.path, 'pub_relay.yaml'))
+        ..writeAsStringSync('''
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+''');
+      final env = {pubRelayHomeEnvVar: custom.path};
+      final (byFlag, flagOut, _) = await run([
+        'check-config',
+        '-c',
+        file.path,
+      ], environment: env);
+      final (byEnv, envOut, _) = await run(
+        ['check-config'],
+        environment: {...env, 'PUB_RELAY_CONFIG': file.path},
+      );
+      expect([byFlag, byEnv], everyElement(ExitCodes.ok));
+      final homeCache = p.join(custom.path, 'cache');
+      expect(flagOut, contains(homeCache));
+      expect(envOut, contains(homeCache));
+    });
+
     test('PUB_RELAY_HOME overrides the directory', () async {
       final custom = Directory(p.join(dir.path, 'custom'))..createSync();
       File(p.join(custom.path, 'pub_relay.yaml')).writeAsStringSync('''

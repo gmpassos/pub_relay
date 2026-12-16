@@ -39,12 +39,20 @@ String? pubRelayHome({Map<String, String>? environment, bool? isWindows}) {
 
 /// The current user's home directory, or `null` when there is none.
 ///
-/// `HOME` (or `USERPROFILE`) answers whenever the process has one. A relay
-/// started by a service manager often does not: systemd gives a system unit
-/// a minimal environment and sets `HOME` only when the unit asks for it, and
-/// a bare container provides neither `HOME` nor `USER`. Then the password
-/// database is consulted, by user name and then by uid. `/etc/passwd` is
-/// read directly rather than shelling out to `getent`.
+/// On Windows that is `USERPROFILE` (falling back to `HOME`): Git Bash,
+/// MSYS and Cygwin set `HOME` to other places, and the documented location
+/// is under the user profile. On macOS and Linux it is `HOME`.
+///
+/// A relay started by a service manager often has no `HOME`: systemd gives
+/// a system unit a minimal environment and sets `HOME` only when the unit
+/// asks for it, and a bare container provides neither `HOME` nor `USER`.
+/// Then the password database is consulted, by user name and then by uid
+/// (`/etc/passwd` is read directly rather than shelling out to `getent`).
+/// A home found there is used only if it is a real, existing directory:
+/// system accounts often carry placeholders (`/nonexistent`, `/`), and
+/// building a cache under those would fail or land in the wrong place, so
+/// `null` is returned instead and callers keep their working-directory
+/// fallback. [directoryExists] is overridable for tests.
 ///
 /// Ported from omnyshell's `resolveUserHome`.
 String? resolveUserHome({
@@ -52,30 +60,47 @@ String? resolveUserHome({
   bool? isWindows,
   String passwdPath = '/etc/passwd',
   String procStatusPath = '/proc/self/status',
+  bool Function(String path)? directoryExists,
 }) {
   final env = environment ?? Platform.environment;
-  final home = env['HOME'] ?? env['USERPROFILE'];
+  final windows = isWindows ?? Platform.isWindows;
+  final home = windows ? (env['USERPROFILE'] ?? env['HOME']) : env['HOME'];
   if (home != null && home.isNotEmpty) return home;
-  if (isWindows ?? Platform.isWindows) return null;
+  if (windows) return null;
+
+  final exists =
+      directoryExists ?? (String path) => Directory(path).existsSync();
+  String? usable(String? path) =>
+      path != null && !_placeholderHomes.contains(path) && exists(path)
+      ? path
+      : null;
 
   // systemd sets USER for a system unit even when it withholds HOME, so a
   // lookup by name is the common case.
   final user = env['USER'] ?? env['LOGNAME'];
   if (user != null && user.isNotEmpty) {
-    final byName = _passwdHome(passwdPath, (f) => f.first == user);
+    final byName = usable(_passwdHome(passwdPath, (f) => f.first == user));
     if (byName != null) return byName;
   }
 
   // Otherwise the real uid, which is always available on Linux.
   final uid = _selfUid(procStatusPath);
   if (uid != null) {
-    final byUid = _passwdHome(passwdPath, (f) => f[2] == '$uid');
+    final byUid = usable(_passwdHome(passwdPath, (f) => f[2] == '$uid'));
     if (byUid != null) return byUid;
     // Trimmed images may lack a password database; root's home is standard.
-    if (uid == 0) return '/root';
+    if (uid == 0) return usable('/root');
   }
-  return user == 'root' ? '/root' : null;
+  return user == 'root' ? usable('/root') : null;
 }
+
+/// Home fields that system accounts use to mean "no home directory".
+const Set<String> _placeholderHomes = {
+  '/',
+  '/nonexistent',
+  '/dev/null',
+  '/var/empty',
+};
 
 /// The home field of the first password entry [matches] accepts, or `null`.
 String? _passwdHome(String passwdPath, bool Function(List<String>) matches) {

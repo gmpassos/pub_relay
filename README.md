@@ -139,9 +139,14 @@ The relay has a home directory:
 | Windows | `%USERPROFILE%\pub_relay\` |
 
 Set `PUB_RELAY_HOME` to use another directory. This is handy for a service
-account, for example `PUB_RELAY_HOME=/var/lib/pub_relay`. When `HOME` is not
-set, as for a systemd system unit, the home directory comes from the password
-database.
+account, for example `PUB_RELAY_HOME=/var/lib/pub_relay`.
+
+- On Windows the home is always under `USERPROFILE`, even when `HOME` is set
+  (as it is in Git Bash or MSYS).
+- When `HOME` is not set, as for a systemd system unit, the home directory
+  comes from the password database. It is used only if it exists and is not
+  a placeholder such as `/nonexistent`. Otherwise there is no pub_relay home,
+  and the cache defaults to `./.pub_relay_cache`.
 
 The relay uses the first configuration file it finds, in this order:
 

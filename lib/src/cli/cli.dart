@@ -176,10 +176,14 @@ typedef _LoadedConfig = ({RelayConfig config, String source});
 /// Lookup order: `--config`, `$PUB_RELAY_CONFIG`, `./pub_relay.yaml`, then
 /// `pub_relay.yaml` in the pub_relay home directory ([pubRelayHome]:
 /// `~/.pub_relay`, or `%USERPROFILE%\pub_relay` on Windows). With none of
-/// them, the built-in defaults (pub.dev only). For the home configuration
-/// and the built-in defaults, the cache defaults to `<home>/cache`, so a
-/// relay started from any directory (e.g. by a service manager) uses the
-/// same cache.
+/// them, the built-in defaults (pub.dev only).
+///
+/// For a configuration file that lives in the home directory, however it
+/// was found (`--config`, the env var, `./` while inside the home, or the
+/// default location), and for the built-in defaults, the cache defaults to
+/// `<home>/cache`. The same file therefore always uses the same cache, and
+/// a relay started from any directory (e.g. by a service manager) shares
+/// it.
 _LoadedConfig? _loadConfig(ArgResults results, _CliContext context) {
   final portText = results['port'] as String?;
   final port = portText == null ? null : int.tryParse(portText);
@@ -197,48 +201,43 @@ _LoadedConfig? _loadConfig(ArgResults results, _CliContext context) {
   final env = context.environment;
   final home = pubRelayHome(environment: env);
   final homeCache = home == null ? null : p.join(home, homeCacheDirName);
+
+  /// Loads [file]; the home cache default applies when the file is in the
+  /// home directory, whichever lookup step found it.
+  _LoadedConfig load(File file, String source) {
+    final inHome =
+        home != null && p.equals(p.dirname(file.absolute.path), home);
+    return (
+      config: loadRelayConfig(
+        file,
+        overrides: overrides,
+        environment: env,
+        defaultCacheDirectory: inHome ? homeCache : null,
+      ),
+      source: source,
+    );
+  }
+
   try {
     final explicit = results['config'] as String?;
     if (explicit != null) {
-      return (
-        config: loadRelayConfig(
-          File(explicit),
-          overrides: overrides,
-          environment: env,
-        ),
-        source: p.absolute(explicit),
-      );
+      return load(File(explicit), p.absolute(explicit));
     }
     final fromEnv = env[configEnvVar];
     if (fromEnv != null && fromEnv.isNotEmpty) {
-      return (
-        config: loadRelayConfig(
-          File(fromEnv),
-          overrides: overrides,
-          environment: env,
-        ),
-        source: '${p.absolute(fromEnv)} (from \$$configEnvVar)',
+      return load(
+        File(fromEnv),
+        '${p.absolute(fromEnv)} (from \$$configEnvVar)',
       );
     }
     final local = File(configFileName);
     if (local.existsSync()) {
-      return (
-        config: loadRelayConfig(local, overrides: overrides, environment: env),
-        source: local.absolute.path,
-      );
+      return load(local, local.absolute.path);
     }
     if (home != null) {
       final homeConfig = File(p.join(home, configFileName));
       if (homeConfig.existsSync()) {
-        return (
-          config: loadRelayConfig(
-            homeConfig,
-            overrides: overrides,
-            environment: env,
-            defaultCacheDirectory: homeCache,
-          ),
-          source: '${homeConfig.path} (default location)',
-        );
+        return load(homeConfig, '${homeConfig.path} (default location)');
       }
     }
     return (
