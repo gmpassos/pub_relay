@@ -5,6 +5,7 @@ description: >-
   repositories side by side, and caches metadata and verified archives so CI
   builds download each package version only once.
 version: 1.0.0
+repository: https://github.com/gmpassos/pub_relay
 
 environment:
   sdk: ^3.10.0
