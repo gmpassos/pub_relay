@@ -312,7 +312,7 @@ auth:
       expect(
         out,
         contains(
-          'url.${relayGit}tools/cli.insteadOf https://github.com/tools/cli',
+          'url.${relayGit}tools/cli.git.insteadOf https://github.com/tools/cli.git',
         ),
       );
       expect(out, contains('credential.$url.helper'));

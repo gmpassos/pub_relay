@@ -226,7 +226,9 @@ void main() {
   test('insteadOf prefixes from repository patterns', () {
     expect(insteadOfPrefix('acme/*'), 'acme/');
     expect(insteadOfPrefix('group/**'), 'group/');
-    expect(insteadOfPrefix('acme/tools'), 'acme/tools');
+    // Exact repositories map only the `.git` URL, so `acme/tools-extra` is
+    // not captured.
+    expect(insteadOfPrefix('acme/tools'), 'acme/tools.git');
     expect(insteadOfPrefix('*'), '');
   });
 

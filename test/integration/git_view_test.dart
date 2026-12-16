@@ -1,6 +1,7 @@
 @Tags(['integration', 'git'])
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
@@ -270,6 +271,132 @@ routes:
       404,
     );
   });
+
+  test('known versions are served while the git host is down', () async {
+    final relay = await startRelay();
+    final built = await relay.get('packages/acme_core/versions/1.0.0.tar.gz');
+    await relay.get('api/packages/acme_core'); // 1.1.0 known, not built.
+    await host.close();
+    // metadata_ttl is 0s, so a rescan would hit the dead host: archives of
+    // known versions must not need it.
+    final again = await relay.get('packages/acme_core/versions/1.0.0.tar.gz');
+    expect(again.status, 200);
+    expect(again.body, built.body);
+    final fromMirror = await relay.get(
+      'packages/acme_core/versions/1.1.0.tar.gz',
+    );
+    expect(fromMirror.status, 200, reason: 'built from the local mirror');
+  });
+
+  test(
+    'snapshot archives carry the snapshot version in their pubspec',
+    () async {
+      final relay = await startRelay();
+      final listing =
+          (await relay.get('api/packages/acme_core')).json
+              as Map<String, Object?>;
+      final snapshot = versionsOf(
+        listing,
+      ).singleWhere((v) => v.contains('-dev.'));
+      final archive = await relay.get(
+        'packages/acme_core/versions/$snapshot.tar.gz',
+      );
+      final files = TarDecoder().decodeBytes(
+        GZipDecoder().decodeBytes(archive.body),
+      );
+      final pubspecText = String.fromCharCodes(
+        files.files.firstWhere((f) => f.name == 'pubspec.yaml').content,
+      );
+      expect(pubspecText, contains('version: $snapshot'));
+      expect(pubspecText, contains('name: acme_core'));
+    },
+  );
+
+  test(
+    'a branch returning to an earlier commit revives its snapshot',
+    () async {
+      final relay = await startRelay();
+      final head = await host.git([
+        '--git-dir=${core.remote}',
+        'rev-parse',
+        'main',
+      ]);
+      var listing =
+          (await relay.get('api/packages/acme_core')).json
+              as Map<String, Object?>;
+      final first = versionsOf(listing).singleWhere((v) => v.contains('-dev.'));
+
+      await core.commit({'pubspec.yaml': pubspec('acme_core', '1.2.0')});
+      await core.push();
+      await relay.get('api/packages/acme_core');
+      await core.forcePushTo(head); // Revert.
+
+      listing =
+          (await relay.get('api/packages/acme_core')).json
+              as Map<String, Object?>;
+      final live = (listing['versions'] as List)
+          .cast<Map<String, Object?>>()
+          .where(
+            (e) =>
+                '${e['version']}'.contains('-dev.') && e['retracted'] != true,
+          )
+          .map((e) => e['version'])
+          .toList();
+      expect(live, [first]);
+    },
+  );
+
+  test(
+    'passthrough: Bearer becomes Basic upstream; TTL respected per credential',
+    () async {
+      host.acceptedTokens = {'gh-user-token'};
+      final relay = await RelayHarness.start('''
+git:
+  sources:
+    - id: hub
+      url: ${host.url}
+      allow_http: true
+      repositories: [acme/*]
+      auth:
+        mode: passthrough
+upstreams:
+  - id: acme
+    git:
+      source: hub
+      metadata_ttl: 1h
+      packages:
+        acme_core: acme/acme_core
+''');
+      const bearer = {'authorization': 'Bearer gh-user-token'};
+      expect(
+        (await relay.get('api/packages/acme_core', headers: bearer)).status,
+        200,
+      );
+      final hitsBefore = relay.upstreamStats('acme').metadataHits;
+      expect(
+        (await relay.get('api/packages/acme_core', headers: bearer)).status,
+        200,
+      );
+      expect(
+        relay.upstreamStats('acme').metadataHits,
+        hitsBefore + 1,
+        reason: 'within metadata_ttl: no rescan',
+      );
+      final basic =
+          'Basic ${base64.encode(utf8.encode('x-access-token:gh-user-token'))}';
+      expect(
+        host.authorizationHeaders.whereType<String>(),
+        everyElement(basic),
+      );
+
+      // Another credential is still checked upstream, and refused.
+      final denied = await relay.get(
+        'api/packages/acme_core',
+        headers: {'authorization': 'Bearer someone-else'},
+      );
+      expect(denied.status, anyOf(403, 404));
+    },
+  );
 
   test('the registry persists frozen versions across restarts', () async {
     final cacheDir = await Directory.systemTemp.createTemp('pub_relay_view_');

@@ -660,7 +660,14 @@ void _printStats(Map<String, Object?> json, StringSink out) {
 }
 
 /// The literal leading segments of a repository pattern, as an insteadOf
-/// prefix: `acme/*` → `acme/`, `acme/tools` → `acme/tools`, `*` → ``.
+/// prefix: `acme/*` → `acme/`, `*` → ``, and an exact repository
+/// `acme/tools` → `acme/tools.git`.
+///
+/// git's insteadOf matches by plain string prefix, so `…/acme/tools` would
+/// also capture `…/acme/tools-extra`, which the relay then refuses. The
+/// `.git` form ends at the repository name, so only URLs written with
+/// `.git` are redirected for exact-repository patterns; organization
+/// patterns redirect both forms.
 String insteadOfPrefix(String pattern) {
   final literal = <String>[];
   for (final segment in pattern.split('/')) {
@@ -669,7 +676,7 @@ String insteadOfPrefix(String pattern) {
     }
     literal.add(segment);
   }
-  return literal.join('/');
+  return '${literal.join('/')}.git';
 }
 
 /// A command `setup-client` runs (or prints with `--dry-run`).

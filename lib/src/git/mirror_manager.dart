@@ -174,8 +174,28 @@ class MirrorManager {
     UpstreamAuthMode.none => null,
     UpstreamAuthMode.token =>
       'Basic ${base64.encode(utf8.encode('${source.auth.username}:${source.auth.token!.value}'))}',
-    UpstreamAuthMode.passthrough => clientAuthorization,
+    UpstreamAuthMode.passthrough => _asGitCredential(
+      source,
+      clientAuthorization,
+    ),
   };
+
+  /// A forwarded client credential in the form git hosts accept on
+  /// smart-HTTP: Basic stays as is; a Bearer token (what `dart pub` sends
+  /// for git views) becomes Basic with the source's username, since hosts
+  /// like GitHub expect `x-access-token:<token>` there.
+  static String? _asGitCredential(
+    GitSourceConfig source,
+    String? authorization,
+  ) {
+    if (authorization == null) return null;
+    final bearer = RegExp(
+      r'^Bearer\s+(\S+)\s*$',
+      caseSensitive: false,
+    ).firstMatch(authorization);
+    if (bearer == null) return authorization;
+    return 'Basic ${base64.encode(utf8.encode('${source.auth.username}:${bearer.group(1)}'))}';
+  }
 
   /// Git config for upstream commands: the credential, scoped to the
   /// source's base URL (git applies `http.<url>.*` only to matching URLs).
@@ -197,10 +217,17 @@ class MirrorManager {
   ///
   /// Throws [GitRepositoryNotFound], [GitAccessDenied] or
   /// [GitCommandException].
+  ///
+  /// With [fetch] `false`, an existing mirror is never updated: only a
+  /// passthrough credential is checked (with an `ls-remote`, unless recently
+  /// accepted). Used for upload-pack POSTs, which must see the refs the
+  /// advertisement showed, and for immutable content (archives of known
+  /// versions). A missing mirror is still created.
   Future<MirrorHandle> ensureFresh(
     GitSourceConfig source,
     String repository, {
     String? clientAuthorization,
+    bool fetch = true,
   }) async {
     final stats = _stats[source.id]!;
     final path = mirrorPath(source, repository);
@@ -208,12 +235,13 @@ class MirrorManager {
     final credentialKey = passthrough
         ? '$path|${sha256.convert(utf8.encode(clientAuthorization ?? ''))}'
         : null;
+    final exists = await Directory(path).exists();
 
     if (passthrough && !_isAuthorized(source, credentialKey!)) {
       // Every credential must be accepted upstream before it is served the
       // shared mirror; the ls-remote doubles as revalidation.
       return _refreshes.run(
-        '$path#$credentialKey',
+        '$path#$credentialKey#${fetch || !exists}',
         () => _refresh(
           source,
           repository,
@@ -221,11 +249,14 @@ class MirrorManager {
           clientAuthorization,
           stats,
           credentialKey: credentialKey,
+          authorizeOnly: !fetch,
         ),
       );
     }
 
-    final exists = await Directory(path).exists();
+    if (exists && !fetch) {
+      return MirrorHandle(source, repository, path, MirrorOutcome.hit);
+    }
     if (exists) {
       final checkedAt = await _checkedAt(path);
       if (checkedAt != null &&
@@ -253,6 +284,7 @@ class MirrorManager {
     String? clientAuthorization,
     GitSourceStats stats, {
     String? credentialKey,
+    bool authorizeOnly = false,
   }) async {
     final config = _upstreamConfig(source, clientAuthorization);
     final url = source.repositoryUrl(repository).toString();
@@ -268,10 +300,13 @@ class MirrorManager {
         allowHttp,
         stats,
         credentialKey,
+        authorizeOnly,
       ),
     );
   }
 
+  /// [authorizeOnly]: check the credential with `ls-remote` but leave an
+  /// existing mirror untouched (see `ensureFresh(fetch: false)`).
   Future<MirrorHandle> _refreshLocked(
     GitSourceConfig source,
     String repository,
@@ -281,6 +316,7 @@ class MirrorManager {
     bool allowHttp,
     GitSourceStats stats,
     String? credentialKey,
+    bool authorizeOnly,
   ) async {
     final exists = await Directory(path).exists();
 
@@ -313,6 +349,9 @@ class MirrorManager {
           await _markChecked(path);
           _log.info('Mirrored ${source.id}:$repository');
           return MirrorHandle(source, repository, path, MirrorOutcome.created);
+        }
+        if (authorizeOnly) {
+          return MirrorHandle(source, repository, path, MirrorOutcome.hit);
         }
 
         final local = await _mirrorUpstreamState(path);

@@ -165,24 +165,12 @@ class GitHttpHandler {
       // POSTs reuse the mirror the advertisement prepared (refreshing in
       // between could change refs mid-session); only a missing mirror or a
       // passthrough credential check needs the upstream.
-      if (isAdvertisement ||
-          passthrough ||
-          !await Directory(
-            mirrors.mirrorPath(source, parsed.repository),
-          ).exists()) {
-        mirror = await mirrors.ensureFresh(
-          source,
-          parsed.repository,
-          clientAuthorization: clientAuthorization,
-        );
-      } else {
-        mirror = MirrorHandle(
-          source,
-          parsed.repository,
-          mirrors.mirrorPath(source, parsed.repository),
-          MirrorOutcome.hit,
-        );
-      }
+      mirror = await mirrors.ensureFresh(
+        source,
+        parsed.repository,
+        clientAuthorization: clientAuthorization,
+        fetch: isAdvertisement,
+      );
     } on GitRepositoryNotFound {
       await _plain(request, HttpStatus.notFound, 'repository not found');
       return '';
@@ -356,20 +344,23 @@ class GitHttpHandler {
     }
   }
 
+  /// Reads the request body, decoding gzip as a stream so the limit applies
+  /// to the *decoded* size while decoding (a small compressed body could
+  /// otherwise expand without bound in memory).
   Future<Uint8List> _readBody(HttpRequest request) async {
+    final encoding = request.headers.value(HttpHeaders.contentEncodingHeader);
+    final gzipped = encoding != null && encoding.toLowerCase().contains('gzip');
+    final Stream<List<int>> body = gzipped
+        ? gzip.decoder.bind(request)
+        : request;
     final builder = BytesBuilder(copy: false);
-    await for (final chunk in request) {
+    await for (final chunk in body) {
       builder.add(chunk);
+      // Breaking out of the loop cancels the subscription, which stops
+      // decoding and reading.
       if (builder.length > maxUploadPackRequestBytes) throw _TooLarge();
     }
-    final raw = builder.takeBytes();
-    final encoding = request.headers.value(HttpHeaders.contentEncodingHeader);
-    if (encoding != null && encoding.toLowerCase().contains('gzip')) {
-      final decoded = gzip.decode(raw);
-      if (decoded.length > maxUploadPackRequestBytes) throw _TooLarge();
-      return Uint8List.fromList(decoded);
-    }
-    return raw;
+    return builder.takeBytes();
   }
 
   static Future<void> _plain(

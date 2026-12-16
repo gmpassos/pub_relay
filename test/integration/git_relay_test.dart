@@ -345,6 +345,53 @@ auth:
     },
   );
 
+  test('an upload-pack POST never refreshes the mirror mid-session', () async {
+    final relay = await RelayHarness.start(
+      sourceYaml(
+        extra: '''
+      branch_ttl: 0s
+''',
+      ),
+    );
+    await mirrorClone(relay);
+    final fetches = relay.server.stats.gitSources['hub']!.fetches;
+    await repo.commit({'README.md': 'moved on\n'});
+    await repo.push();
+    // A protocol v2 ls-refs POST after the TTL expired: served from the
+    // mirror as advertised, no fetch.
+    String pkt(String s) =>
+        '${(s.length + 4).toRadixString(16).padLeft(4, '0')}$s';
+    final response = await fetch(
+      repoUrl(relay).resolve('tools.git/git-upload-pack'),
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-git-upload-pack-request',
+        'git-protocol': 'version=2',
+      },
+      body: utf8.encode('${pkt('command=ls-refs\n')}0000'),
+    );
+    expect(response.status, 200);
+    expect(relay.server.stats.gitSources['hub']!.fetches, fetches);
+  });
+
+  test('a gzip body that decompresses past the limit is refused', () async {
+    final relay = await RelayHarness.start(sourceYaml());
+    await mirrorClone(relay);
+    // ~65 MiB of zeros compresses to ~64 KiB.
+    final bomb = gzip.encode(List<int>.filled(65 * 1024 * 1024, 0));
+    expect(bomb.length, lessThan(1024 * 1024));
+    final response = await fetch(
+      repoUrl(relay).resolve('tools.git/git-upload-pack'),
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-git-upload-pack-request',
+        'content-encoding': 'gzip',
+      },
+      body: bomb,
+    );
+    expect(response.status, 413);
+  });
+
   test('client-config lists the git sources and hosted routes', () async {
     final relay = await RelayHarness.start(sourceYaml());
     final response = await relay.get('-/client-config');

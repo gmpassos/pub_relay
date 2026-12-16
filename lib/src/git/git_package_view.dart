@@ -234,13 +234,17 @@ class GitPackageView {
     String version, {
     String? clientAuthorization,
   }) async {
-    var registry = await _fresh(
-      package,
-      clientAuthorization: clientAuthorization,
-    );
-    var entry = registry?.versions[version];
+    final spec = config.specFor(package);
+    if (spec == null) throw ArchiveNotFound(package, version);
+    if (!await _authorize(spec, clientAuthorization)) {
+      throw ArchiveNotFound(package, version);
+    }
+    // A listed version is frozen, so its archive never needs the git host:
+    // a known version is served (or built from the mirror) even while the
+    // host is down. Only an unknown version triggers a rescan.
+    var entry = (await _load(package))?.versions[version];
     if (entry == null) {
-      registry = await _fresh(
+      final registry = await _fresh(
         package,
         clientAuthorization: clientAuthorization,
         forceRefresh: true,
@@ -248,7 +252,6 @@ class GitPackageView {
       entry = registry?.versions[version];
     }
     if (entry == null) throw ArchiveNotFound(package, version);
-    final spec = config.specFor(package)!;
 
     final key = archiveKey(config.id, package, version);
     final cached = await _cachedArchive(key, entry);
@@ -333,23 +336,20 @@ class GitPackageView {
   }) async {
     final spec = config.specFor(package);
     if (spec == null) return null;
-    final passthrough = source.auth.mode == UpstreamAuthMode.passthrough;
+    if (!await _authorize(spec, clientAuthorization)) return null;
     final registry = await _load(package);
     final checkedAt = registry?.checkedAt;
     final fresh =
         checkedAt != null &&
         !_now().difference(checkedAt).isNegative &&
         _now().difference(checkedAt) < config.metadataTtl;
-    if (fresh && !forceRefresh && !passthrough) {
+    if (fresh && !forceRefresh) {
       stats.metadataHits++;
       return registry;
     }
-    final flightKey = passthrough
-        ? '$package#${sha256.convert(utf8.encode(clientAuthorization ?? ''))}'
-        : package;
-    final joined = _refreshes.isPending(flightKey);
+    final joined = _refreshes.isPending(package);
     final result = await _refreshes.run(
-      flightKey,
+      package,
       () => _rescan(package, spec, clientAuthorization),
     );
     if (joined) {
@@ -358,6 +358,29 @@ class GitPackageView {
       stats.metadataMisses++;
     }
     return result;
+  }
+
+  /// In passthrough mode, checks that [clientAuthorization] may read the
+  /// package's repository (cached per credential for `auth_cache_ttl`;
+  /// never updates the mirror). Returns `false` when the repository does not
+  /// exist for that credential. Throws [GitAccessDenied] when refused.
+  /// Always `true` in other modes, where relay tokens decide.
+  Future<bool> _authorize(
+    GitPackageSpec spec,
+    String? clientAuthorization,
+  ) async {
+    if (source.auth.mode != UpstreamAuthMode.passthrough) return true;
+    try {
+      await mirrors.ensureFresh(
+        source,
+        spec.repository,
+        clientAuthorization: clientAuthorization,
+        fetch: false,
+      );
+      return true;
+    } on GitRepositoryNotFound {
+      return false;
+    }
   }
 
   Future<GitPackageRegistry?> _rescan(
@@ -474,10 +497,32 @@ class GitPackageView {
       } on GitCommandException {
         continue; // No such branch.
       }
-      final existing = registry.versions.values.any(
-        (e) => e.kind == 'snapshot' && e.ref == branch && e.sha == head,
-      );
-      if (existing) continue;
+      final existing = registry.versions.values
+          .where(
+            (e) => e.kind == 'snapshot' && e.ref == branch && e.sha == head,
+          )
+          .firstOrNull;
+      if (existing != null) {
+        // The branch came back to a commit it had before (e.g. a revert
+        // force-push): that snapshot is the live one again.
+        if (existing.retracted) {
+          existing
+            ..retracted = false
+            ..retractedAt = null;
+          for (final e in registry.versions.values) {
+            if (e.kind == 'snapshot' &&
+                e.ref == branch &&
+                !identical(e, existing) &&
+                !e.retracted) {
+              e
+                ..retracted = true
+                ..retractedAt = now;
+            }
+          }
+          changed = true;
+        }
+        continue;
+      }
       if (registry.skipped['refs/heads/$branch'] == head) continue;
       final pubspec = await _validPubspec(
         package,
@@ -650,7 +695,15 @@ class GitPackageView {
     String key,
   ) async {
     final mirror = mirrors.mirrorPath(source, spec.repository);
-    final bytes = await _buildArchive(mirror, entry.sha, spec.path);
+    final bytes = await _buildArchive(
+      mirror,
+      entry.sha,
+      spec.path,
+      // A snapshot's commit still says its base version (1.5.0); the
+      // archive must carry the version it is published as, or pub's cache
+      // would hold a "1.5.0" that is really a snapshot.
+      pubspecVersion: entry.kind == 'snapshot' ? entry.version : null,
+    );
     final digest = sha256.convert(bytes).toString();
     await writeBlob(store, key, bytes);
     viewStats.archivesBuilt++;
@@ -677,11 +730,14 @@ class GitPackageView {
   }
 
   /// Builds the archive of [packagePath] at [sha] in the mirror [mirror].
+  /// [pubspecVersion], when given, replaces the top-level `version:` of the
+  /// archived pubspec.yaml (branch snapshots).
   Future<Uint8List> _buildArchive(
     String mirror,
     String sha,
-    String packagePath,
-  ) async {
+    String packagePath, {
+    String? pubspecVersion,
+  }) async {
     final prefix = packagePath.isEmpty ? '' : '$packagePath/';
     // All entries under the package directory.
     final listing = await git.run([
@@ -791,7 +847,13 @@ class GitPackageView {
     );
     final archive = buildDeterministicTarGz([
       for (final f in selected)
-        TarFile(f.path, blobs[f.object]!, executable: f.executable),
+        TarFile(
+          f.path,
+          f.path == 'pubspec.yaml' && pubspecVersion != null
+              ? withPubspecVersion(blobs[f.object]!, pubspecVersion)
+              : blobs[f.object]!,
+          executable: f.executable,
+        ),
     ]);
     if (archive.length > config.maxArchiveBytes) {
       throw GitViewException(
@@ -843,6 +905,17 @@ class GitPackageView {
     }
     return result;
   }
+}
+
+/// [pubspec] (pubspec.yaml bytes) with its top-level `version:` set to
+/// [version]. Only that line changes; formatting and comments are kept.
+List<int> withPubspecVersion(List<int> pubspec, String version) {
+  final text = utf8.decode(pubspec, allowMalformed: true);
+  final updated = text.replaceFirst(
+    RegExp(r'^version:[^\r\n]*', multiLine: true),
+    'version: $version',
+  );
+  return utf8.encode(updated);
 }
 
 /// The prerelease version of a branch snapshot: the pubspec version plus

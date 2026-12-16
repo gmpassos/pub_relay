@@ -58,7 +58,10 @@ jobs:
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
-          directory: ./coverage/
+          # Only the lcov report (test_with_coverage also writes
+          # coverage.json, which Codecov would pick up as a second report).
+          files: ./coverage/lcov.info
+          disable_search: true
           flags: unittests
           env_vars: OS,DART
           fail_ci_if_error: false

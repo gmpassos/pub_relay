@@ -1134,9 +1134,11 @@ routes and git sources your token may use, then configures the runner:
 `--dry-run` prints the commands instead. `--no-git` and `--no-pub` skip a
 part, and `--token-env` names a different variable.
 
-> An `insteadOf` rule for a single repository (`acme/tools`) matches by URL
-> prefix, so it also captures `acme/tools-extra`, which the relay then
-> refuses unless it is allowlisted. Prefer organization patterns (`acme/*`).
+> git matches `insteadOf` rules by plain URL prefix. For an exact-repository
+> pattern (`acme/tools`), setup-client therefore maps only
+> `…/acme/tools.git`. A bare `…/acme/tools` prefix would also capture
+> `acme/tools-extra`. Write those git URLs with `.git`, or prefer
+> organization patterns (`acme/*`), which redirect both forms.
 
 ### Relay inside the job
 
