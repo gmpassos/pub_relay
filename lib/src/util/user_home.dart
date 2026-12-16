@@ -1,0 +1,113 @@
+/// Locating the user's home directory and the pub_relay home directory
+/// (default configuration file and cache).
+library;
+
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
+/// Environment variable that overrides the pub_relay home directory.
+const String pubRelayHomeEnvVar = 'PUB_RELAY_HOME';
+
+/// Name of the configuration file inside the pub_relay home directory (and
+/// the one looked up in the current directory).
+const String configFileName = 'pub_relay.yaml';
+
+/// Name of the cache directory inside the pub_relay home directory.
+const String homeCacheDirName = 'cache';
+
+/// The pub_relay home directory: `$PUB_RELAY_HOME` when set, otherwise
+/// `~/.pub_relay` on macOS and Linux and `%USERPROFILE%\pub_relay` on
+/// Windows (a dot-directory is the Unix convention for per-user state;
+/// Windows has no such convention). `null` when no home directory can be
+/// determined.
+///
+/// [isWindows] defaults to the current platform; tests pass it to check
+/// both layouts.
+String? pubRelayHome({Map<String, String>? environment, bool? isWindows}) {
+  final env = environment ?? Platform.environment;
+  final override = env[pubRelayHomeEnvVar];
+  if (override != null && override.trim().isNotEmpty) {
+    return p.normalize(p.absolute(override.trim()));
+  }
+  final windows = isWindows ?? Platform.isWindows;
+  final home = resolveUserHome(environment: env, isWindows: windows);
+  if (home == null) return null;
+  final context = windows ? p.windows : p.posix;
+  return context.join(home, windows ? 'pub_relay' : '.pub_relay');
+}
+
+/// The current user's home directory, or `null` when there is none.
+///
+/// `HOME` (or `USERPROFILE`) answers whenever the process has one. A relay
+/// started by a service manager often does not: systemd gives a system unit
+/// a minimal environment and sets `HOME` only when the unit asks for it, and
+/// a bare container provides neither `HOME` nor `USER`. Then the password
+/// database is consulted, by user name and then by uid. `/etc/passwd` is
+/// read directly rather than shelling out to `getent`.
+///
+/// Ported from omnyshell's `resolveUserHome`.
+String? resolveUserHome({
+  Map<String, String>? environment,
+  bool? isWindows,
+  String passwdPath = '/etc/passwd',
+  String procStatusPath = '/proc/self/status',
+}) {
+  final env = environment ?? Platform.environment;
+  final home = env['HOME'] ?? env['USERPROFILE'];
+  if (home != null && home.isNotEmpty) return home;
+  if (isWindows ?? Platform.isWindows) return null;
+
+  // systemd sets USER for a system unit even when it withholds HOME, so a
+  // lookup by name is the common case.
+  final user = env['USER'] ?? env['LOGNAME'];
+  if (user != null && user.isNotEmpty) {
+    final byName = _passwdHome(passwdPath, (f) => f.first == user);
+    if (byName != null) return byName;
+  }
+
+  // Otherwise the real uid, which is always available on Linux.
+  final uid = _selfUid(procStatusPath);
+  if (uid != null) {
+    final byUid = _passwdHome(passwdPath, (f) => f[2] == '$uid');
+    if (byUid != null) return byUid;
+    // Trimmed images may lack a password database; root's home is standard.
+    if (uid == 0) return '/root';
+  }
+  return user == 'root' ? '/root' : null;
+}
+
+/// The home field of the first password entry [matches] accepts, or `null`.
+String? _passwdHome(String passwdPath, bool Function(List<String>) matches) {
+  try {
+    final file = File(passwdPath);
+    if (!file.existsSync()) return null;
+    for (final line in file.readAsLinesSync()) {
+      // name:password:uid:gid:gecos:home:shell
+      final fields = line.split(':');
+      if (fields.length > 5 && matches(fields)) {
+        return fields[5].isEmpty ? null : fields[5];
+      }
+    }
+  } on Object {
+    // An unreadable password database just means "unknown".
+  }
+  return null;
+}
+
+/// This process's real uid from `/proc` (Linux only; `null` elsewhere).
+int? _selfUid(String procStatusPath) {
+  try {
+    final file = File(procStatusPath);
+    if (!file.existsSync()) return null;
+    for (final line in file.readAsLinesSync()) {
+      // `Uid:\t<real>\t<effective>\t<saved>\t<fs>`
+      if (!line.startsWith('Uid:')) continue;
+      final parts = line.split(RegExp(r'\s+'));
+      if (parts.length > 1) return int.tryParse(parts[1]);
+    }
+  } on Object {
+    // Not Linux, or /proc is not mounted.
+  }
+  return null;
+}

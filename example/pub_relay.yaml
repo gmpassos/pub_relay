@@ -4,6 +4,10 @@
 # Validate it with:   dart run pub_relay check-config -c example/pub_relay.yaml
 # Run it with:        dart run pub_relay serve -c example/pub_relay.yaml
 #
+# Default location: copy it to ~/.pub_relay/pub_relay.yaml
+# (%USERPROFILE%\pub_relay\pub_relay.yaml on Windows, or $PUB_RELAY_HOME)
+# and `pub_relay serve` finds it without -c.
+#
 # Durations: 500ms, 30s, 10m, 2h, 1d. Sizes: 4096, 64KB, 256MB, 1GiB.
 # Relative paths resolve against this file's directory.
 
@@ -20,8 +24,10 @@ server:
   max_url_length: 4096
 
 cache:
-  # Persistent cache. Keep it on a volume that survives restarts.
-  directory: .pub_relay_cache
+  # Persistent cache. Keep it on a volume that survives restarts. When unset:
+  # <pub_relay home>/cache for a config in the pub_relay home directory
+  # (~/.pub_relay/cache), otherwise .pub_relay_cache next to this file.
+  # directory: /var/cache/pub_relay
   # Defaults for every upstream (each may override them under `cache:`).
   metadata_ttl: 10m       # How long a package listing is reused unchanged.
   negative_ttl: 1m        # How long "package not found" is remembered.

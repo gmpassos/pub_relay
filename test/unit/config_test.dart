@@ -102,7 +102,8 @@ upstreams:
       expect(config.security.tokens[1].allows('onepub'), isFalse);
       expect(config.security.tokens[2].admin, isTrue);
       expect(config.security.allowedNetworks, hasLength(5));
-      // Relative cache directory resolves against the config file.
+      // The example sets no cache.directory and no default was passed: the
+      // cache goes next to the config file.
       // (p.equals: Windows paths compare case-insensitively.)
       expect(
         p.equals(config.cache.directory, p.join(dir.path, '.pub_relay_cache')),
@@ -139,6 +140,37 @@ logging:
       // Absolute on every platform (on Windows "/tmp/x" gains the current
       // drive).
       expect(config.cache.directory, p.normalize(p.absolute('/tmp/x')));
+    });
+
+    test('defaultCacheDirectory applies only when nothing sets one', () {
+      final fallback = p.join(dir.path, 'home-cache');
+      expect(
+        parseRelayConfig(
+          '',
+          environment: const {},
+          defaultCacheDirectory: fallback,
+        ).cache.directory,
+        p.normalize(p.absolute(fallback)),
+      );
+      expect(
+        parseRelayConfig(
+          'cache:\n  directory: ${p.join(dir.path, 'explicit')}\n',
+          environment: const {},
+          defaultCacheDirectory: fallback,
+        ).cache.directory,
+        p.normalize(p.join(dir.path, 'explicit')),
+      );
+      expect(
+        parseRelayConfig(
+          '',
+          environment: const {},
+          defaultCacheDirectory: fallback,
+          overrides: ConfigOverrides(
+            cacheDirectory: p.join(dir.path, 'from-cli'),
+          ),
+        ).cache.directory,
+        p.normalize(p.join(dir.path, 'from-cli')),
+      );
     });
 
     test('durations and sizes are parsed', () {

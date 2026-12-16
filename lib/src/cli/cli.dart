@@ -11,12 +11,14 @@ import 'dart:io';
 import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:logging/logging.dart';
+import 'package:path/path.dart' as p;
 
 import '../config/config_loader.dart';
 import '../config/relay_config.dart';
 import '../config/units.dart';
 import '../server/relay_server.dart';
 import '../util/redactor.dart';
+import '../util/user_home.dart';
 import '../version.dart';
 
 /// Exit codes (BSD `sysexits` where one fits).
@@ -36,9 +38,6 @@ const String urlEnvVar = 'PUB_RELAY_URL';
 
 /// Environment variable with the token for `stats`.
 const String tokenEnvVar = 'PUB_RELAY_TOKEN';
-
-/// Configuration file used when none is given and it exists.
-const String defaultConfigFileName = 'pub_relay.yaml';
 
 /// Runs the CLI with [args] and returns the exit code.
 ///
@@ -131,8 +130,10 @@ void _addConfigOptions(ArgParser parser) {
       abbr: 'c',
       help:
           'YAML configuration file. Defaults to \$$configEnvVar, then '
-          './$defaultConfigFileName if it exists; without one, the relay '
-          'serves pub.dev only.',
+          './$configFileName, then ~/.pub_relay/$configFileName '
+          '(%USERPROFILE%\\pub_relay on Windows; \$$pubRelayHomeEnvVar '
+          'overrides the directory). Without one, the relay serves pub.dev '
+          'only.',
       valueHelp: 'path',
     )
     ..addOption(
@@ -165,9 +166,21 @@ void _addConfigOptions(ArgParser parser) {
     );
 }
 
+/// A loaded configuration and a description of where it came from (shown in
+/// the startup banner and by `check-config`).
+typedef _LoadedConfig = ({RelayConfig config, String source});
+
 /// Loads the configuration selected by [results], or prints the problems
 /// and returns `null`.
-RelayConfig? _loadConfig(ArgResults results, _CliContext context) {
+///
+/// Lookup order: `--config`, `$PUB_RELAY_CONFIG`, `./pub_relay.yaml`, then
+/// `pub_relay.yaml` in the pub_relay home directory ([pubRelayHome]:
+/// `~/.pub_relay`, or `%USERPROFILE%\pub_relay` on Windows). With none of
+/// them, the built-in defaults (pub.dev only). For the home configuration
+/// and the built-in defaults, the cache defaults to `<home>/cache`, so a
+/// relay started from any directory (e.g. by a service manager) uses the
+/// same cache.
+_LoadedConfig? _loadConfig(ArgResults results, _CliContext context) {
   final portText = results['port'] as String?;
   final port = portText == null ? null : int.tryParse(portText);
   if (portText != null && port == null) {
@@ -181,28 +194,64 @@ RelayConfig? _loadConfig(ArgResults results, _CliContext context) {
     publicUrl: results['public-url'] as String?,
     logLevel: results['log-level'] as String?,
   );
-  final path =
-      results['config'] as String? ?? context.environment[configEnvVar];
+  final env = context.environment;
+  final home = pubRelayHome(environment: env);
+  final homeCache = home == null ? null : p.join(home, homeCacheDirName);
   try {
-    if (path != null) {
-      return loadRelayConfig(
-        File(path),
-        overrides: overrides,
-        environment: context.environment,
+    final explicit = results['config'] as String?;
+    if (explicit != null) {
+      return (
+        config: loadRelayConfig(
+          File(explicit),
+          overrides: overrides,
+          environment: env,
+        ),
+        source: p.absolute(explicit),
       );
     }
-    final local = File(defaultConfigFileName);
+    final fromEnv = env[configEnvVar];
+    if (fromEnv != null && fromEnv.isNotEmpty) {
+      return (
+        config: loadRelayConfig(
+          File(fromEnv),
+          overrides: overrides,
+          environment: env,
+        ),
+        source: '${p.absolute(fromEnv)} (from \$$configEnvVar)',
+      );
+    }
+    final local = File(configFileName);
     if (local.existsSync()) {
-      return loadRelayConfig(
-        local,
-        overrides: overrides,
-        environment: context.environment,
+      return (
+        config: loadRelayConfig(local, overrides: overrides, environment: env),
+        source: local.absolute.path,
       );
     }
-    return parseRelayConfig(
-      '',
-      overrides: overrides,
-      environment: context.environment,
+    if (home != null) {
+      final homeConfig = File(p.join(home, configFileName));
+      if (homeConfig.existsSync()) {
+        return (
+          config: loadRelayConfig(
+            homeConfig,
+            overrides: overrides,
+            environment: env,
+            defaultCacheDirectory: homeCache,
+          ),
+          source: '${homeConfig.path} (default location)',
+        );
+      }
+    }
+    return (
+      config: parseRelayConfig(
+        '',
+        overrides: overrides,
+        environment: env,
+        defaultCacheDirectory: homeCache,
+      ),
+      source: home == null
+          ? 'none (built-in defaults)'
+          : 'none (built-in defaults; create '
+                '${p.join(home, configFileName)} to configure)',
     );
   } on ConfigException catch (e) {
     context.err.writeln(e);
@@ -212,9 +261,15 @@ RelayConfig? _loadConfig(ArgResults results, _CliContext context) {
 
 /// Describes the configuration (shared by the startup banner and
 /// `check-config`).
-void _describeConfig(RelayConfig config, StringSink out, {Uri? listening}) {
+void _describeConfig(
+  RelayConfig config,
+  StringSink out, {
+  required String source,
+  Uri? listening,
+}) {
   final security = config.security;
   out
+    ..writeln('  Config:      $source')
     ..writeln(
       '  Listening:   ${listening ?? 'http://${config.server.host}:${config.server.port}/'}',
     )
@@ -265,8 +320,9 @@ class _ServeCommand extends Command<int> {
 
   @override
   Future<int> run() async {
-    final config = _loadConfig(argResults!, context);
-    if (config == null) return ExitCodes.config;
+    final loaded = _loadConfig(argResults!, context);
+    if (loaded == null) return ExitCodes.config;
+    final config = loaded.config;
 
     final redactor = Redactor(config.secrets);
     final logSubscription = _setUpLogging(
@@ -300,7 +356,7 @@ class _ServeCommand extends Command<int> {
         path: '/',
       );
       out.writeln('pub_relay $pubRelayVersion');
-      _describeConfig(config, out, listening: listening);
+      _describeConfig(config, out, source: loaded.source, listening: listening);
       out
         ..writeln(
           '  Cached:      ${server.store.blobCount} file(s), '
@@ -386,10 +442,10 @@ class _CheckConfigCommand extends Command<int> {
 
   @override
   Future<int> run() async {
-    final config = _loadConfig(argResults!, context);
-    if (config == null) return ExitCodes.config;
+    final loaded = _loadConfig(argResults!, context);
+    if (loaded == null) return ExitCodes.config;
     context.out.writeln('Configuration is valid.');
-    _describeConfig(config, context.out);
+    _describeConfig(loaded.config, context.out, source: loaded.source);
     return ExitCodes.ok;
   }
 }
