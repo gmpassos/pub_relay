@@ -284,6 +284,12 @@ class PubRelayServer {
     for (final upstream in _upstreams.values) {
       upstream.client.close(force: force);
     }
+    // Git requests may still run git (e.g. recording served commits after
+    // the response); let them finish so no process outlives the relay.
+    await _git?.idle().timeout(
+      const Duration(seconds: 30),
+      onTimeout: () => <void>[],
+    );
     if (!_done.isCompleted) _done.complete();
   }
 

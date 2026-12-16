@@ -112,9 +112,25 @@ class GitHttpHandler {
     return null;
   }
 
+  /// Requests being handled, including work that continues after the
+  /// response (recording keep-refs), so shutdown can wait for git processes
+  /// to finish before the cache directory goes away.
+  final Set<Future<void>> _active = {};
+
+  /// Completes when every request being handled has finished.
+  Future<void> idle() => Future.wait(_active.toList());
+
   /// Handles [request] (its path starts with [gitPathPrefix]). Returns a
   /// short outcome label for the access log.
-  Future<String> handle(HttpRequest request) async {
+  Future<String> handle(HttpRequest request) {
+    final result = _handle(request);
+    final tracked = result.then<void>((_) {}, onError: (Object _) {});
+    _active.add(tracked);
+    tracked.whenComplete(() => _active.remove(tracked)).ignore();
+    return result;
+  }
+
+  Future<String> _handle(HttpRequest request) async {
     final parsed = parseGitRequestPath(request.uri.pathSegments);
     if (parsed == null) {
       await _plain(request, HttpStatus.notFound, 'not a git repository path');
