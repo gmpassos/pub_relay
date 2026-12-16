@@ -395,6 +395,87 @@ auth:
     expect(response.status, 413);
   });
 
+  test('protocol v0 clients get the service announcement', () async {
+    final relay = await RelayHarness.start(sourceYaml());
+    final target = p.join(clientDir.path, 'v0-clone');
+    await client([
+      '-c',
+      'protocol.version=0',
+      'clone',
+      '-q',
+      '--mirror',
+      repoUrl(relay).toString(),
+      target,
+    ]);
+    expect(await client(['--git-dir=$target', 'tag']), 'v1.0.0');
+  });
+
+  test('a tag deleted upstream: followed, or kept with pin', () async {
+    for (final policy in ['follow', 'pin']) {
+      final relay = await RelayHarness.start(
+        sourceYaml(
+          extra:
+              '''
+      branch_ttl: 0s
+      tag_policy: $policy
+''',
+        ),
+      );
+      await mirrorClone(relay);
+      await repo.deleteRemoteTag('v1.0.0');
+      final clone = await mirrorClone(relay);
+      final tags = await client(['--git-dir=$clone', 'tag']);
+      expect(tags, policy == 'follow' ? isEmpty : 'v1.0.0', reason: policy);
+      expect(relay.server.stats.gitSources['hub']!.tagChanges, 1);
+      await repo.push(); // Restore the tag for the next policy.
+    }
+  });
+
+  test('wrong methods, bad bodies and missing repositories', () async {
+    final relay = await RelayHarness.start(sourceYaml());
+    final base = repoUrl(relay);
+    expect(
+      (await fetch(base.resolve('tools.git/git-upload-pack'))).status,
+      405,
+    );
+    expect(
+      (await fetch(
+        base.resolve('tools.git/info/refs?service=git-upload-pack'),
+        method: 'POST',
+      )).status,
+      405,
+    );
+    final badGzip = await fetch(
+      base.resolve('tools.git/git-upload-pack'),
+      method: 'POST',
+      headers: {'content-encoding': 'gzip'},
+      body: utf8.encode('definitely not gzip'),
+    );
+    expect(badGzip.status, 400);
+    final missing = await fetch(
+      repoUrl(
+        relay,
+        'acme/missing',
+      ).resolve('missing.git/info/refs?service=git-upload-pack'),
+    );
+    expect(missing.status, 404);
+    expect(
+      (await fetch(relay.url.resolve('git/${host.authority}/x'))).status,
+      404,
+    );
+  });
+
+  test('stats report git sources', () async {
+    final relay = await RelayHarness.start(sourceYaml());
+    await mirrorClone(relay);
+    final stats = await relay.statsJson();
+    final hub = (stats['git_sources'] as Map)['hub'] as Map;
+    expect(hub['mirrors_created'], 1);
+    expect(hub['bytes_served'], greaterThan(0));
+    expect(hub['mirror_size_bytes'], greaterThan(0));
+    expect((await relay.get('-/health')).json, containsPair('git', isNotEmpty));
+  });
+
   test('client-config lists the git sources and hosted routes', () async {
     final relay = await RelayHarness.start(sourceYaml());
     final response = await relay.get('-/client-config');

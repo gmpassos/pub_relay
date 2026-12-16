@@ -60,7 +60,7 @@ upstreams:
 
   - id: onepub
     # Your OnePub organization's hosted URL (from `onepub export`).
-    url: https://onepub.dev/api/soaddavuhn/
+    url: https://onepub.dev/api/your-org-id/
     auth:
       # The relay holds one OnePub token (a CI/service token) and uses it for
       # every client allowed on this route.

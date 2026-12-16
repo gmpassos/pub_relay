@@ -1,3 +1,25 @@
+## 1.0.1
+
+### Fixed
+
+- **Git-backed packages:** a `.pubignore` / `.gitignore` line ending with an
+  unterminated `[` no longer breaks the archive build. Such a pattern is
+  skipped, as pub skips invalid patterns.
+- **Windows:** an empty `USERPROFILE` no longer hides the pub_relay home.
+  The relay falls back to `HOME`.
+
+### Tests
+
+- Line coverage is now about 94%, up from 88%. New tests cover:
+  - unusual upstream answers: archive status codes, empty and chunked
+    archives, stalled downloads, broken redirects, `Last-Modified`
+    revalidation, invalid documents and size limits
+  - git protocol v0 clients
+  - tags deleted upstream, under both policies
+  - invalid request bodies
+  - CLI error paths and logging
+  - every configuration validation message
+
 ## 1.0.0
 
 Initial release.

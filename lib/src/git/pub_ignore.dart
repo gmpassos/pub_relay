@@ -110,6 +110,9 @@ String? _globToRegex(String glob) {
       case '?':
         out.write('[^/]');
       case '[':
+        // A class needs at least one character before its `]`; a `[` at
+        // (or next to) the end is an unterminated class: invalid.
+        if (i + 2 >= glob.length) return null;
         final close = glob.indexOf(']', i + 2);
         if (close < 0) return null;
         var content = glob.substring(i + 1, close);

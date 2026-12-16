@@ -196,7 +196,7 @@ class UpstreamConfig {
   final String id;
 
   /// Hosted URL of the repository, normalized to end with `/`
-  /// (`https://pub.dev/`, `https://onepub.dev/api/soaddavuhn/`). Never holds
+  /// (`https://pub.dev/`, `https://onepub.dev/api/your-org-id/`). Never holds
   /// credentials: the loader rejects URLs with user info.
   final Uri baseUrl;
 

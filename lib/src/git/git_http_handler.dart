@@ -376,15 +376,24 @@ class GitHttpHandler {
         : ByteConversionSink.from(output);
     var raw = 0;
     var rawTooLarge = false;
+    FormatException? invalid;
     await for (final chunk in request) {
       raw += chunk.length;
       if (raw > maxUploadPackRequestBytes) {
         rawTooLarge = true;
         break; // Stop reading a body that is too large even compressed.
       }
-      if (!output.overflowed) input.add(chunk);
+      // After a decode error or an overflow, keep draining (bounded) so the
+      // client gets the error response rather than a connection reset.
+      if (output.overflowed || invalid != null) continue;
+      try {
+        input.add(chunk);
+      } on FormatException catch (e) {
+        invalid = e;
+      }
     }
     if (rawTooLarge || output.overflowed) throw _TooLarge();
+    if (invalid != null) throw invalid;
     input.close();
     if (output.overflowed) throw _TooLarge();
     return output.bytes.takeBytes();

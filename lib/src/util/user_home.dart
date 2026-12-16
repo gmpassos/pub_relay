@@ -64,7 +64,11 @@ String? resolveUserHome({
 }) {
   final env = environment ?? Platform.environment;
   final windows = isWindows ?? Platform.isWindows;
-  final home = windows ? (env['USERPROFILE'] ?? env['HOME']) : env['HOME'];
+  String? nonEmpty(String? value) =>
+      value == null || value.isEmpty ? null : value;
+  final home = windows
+      ? nonEmpty(env['USERPROFILE']) ?? nonEmpty(env['HOME'])
+      : nonEmpty(env['HOME']);
   if (home != null && home.isNotEmpty) return home;
   if (windows) return null;
 
