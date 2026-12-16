@@ -137,10 +137,16 @@ class UpstreamAuth {
   /// upstream is asked again.
   final Duration authCacheTtl;
 
+  /// For git sources: the Basic-auth user name sent with [token] (git hosts
+  /// take the token as password: GitHub expects `x-access-token`, GitLab
+  /// `oauth2`).
+  final String username;
+
   const UpstreamAuth({
     this.mode = UpstreamAuthMode.none,
     this.token,
     this.authCacheTtl = const Duration(seconds: 60),
+    this.username = 'x-access-token',
   }) : assert(mode != UpstreamAuthMode.token || token != null);
 }
 
@@ -218,17 +224,214 @@ class UpstreamConfig {
   });
 }
 
-/// Maps a relay path prefix to an upstream.
+/// Maps a relay path prefix to one or more package sources.
 @immutable
 class RouteConfig {
   /// Normalized prefix: `/` for the default route, otherwise `/name/` (one or
   /// more segments, always starting and ending with `/`).
   final String prefix;
 
-  /// The [UpstreamConfig.id] served under [prefix].
-  final String upstreamId;
+  /// Ids of the [UpstreamConfig]s / [GitViewConfig]s served under [prefix],
+  /// in order. With several, every id but the last is a git view, which
+  /// *owns* the package names it is configured for; any other name goes to
+  /// the next id (see `RelayConfig.sourceFor`).
+  final List<String> upstreamIds;
 
-  const RouteConfig({required this.prefix, required this.upstreamId});
+  const RouteConfig({required this.prefix, required this.upstreamIds});
+}
+
+/// What happens when an upstream git tag is moved or deleted.
+enum TagPolicy {
+  /// Mirror the change (as the upstream would serve it); log and count it.
+  follow,
+
+  /// Keep the first-seen commit for every tag; a deleted tag stays.
+  pin,
+}
+
+/// A git hosting service (GitHub, GitLab, Gitea, …) whose repositories the
+/// relay mirrors and serves over git smart-HTTP.
+@immutable
+class GitSourceConfig {
+  /// Unique id: cache namespace, token scope and stats key.
+  final String id;
+
+  /// Base URL of the host, ending with `/` (`https://github.com/`).
+  final Uri baseUrl;
+
+  /// Allowlist of repository path patterns (`acme/*`, `acme/tools`,
+  /// `group/**` for nested GitLab groups, `*` for one-level everything).
+  /// Repositories matching none are refused.
+  final List<String> repositories;
+
+  /// How the relay authenticates to the host. [UpstreamAuth.username] is the
+  /// Basic-auth user sent with the token (`x-access-token` for GitHub,
+  /// `oauth2` for GitLab).
+  final UpstreamAuth auth;
+
+  /// How long a mirror's branches are served before revalidating upstream.
+  final Duration branchTtl;
+
+  /// How long tags are trusted for repositories whose branches are not
+  /// revalidated (tags are compared on every revalidation anyway).
+  final Duration tagTtl;
+
+  final TagPolicy tagPolicy;
+
+  /// How long past [branchTtl] a mirror may be served while the host fails.
+  final Duration staleIfError;
+
+  /// Most concurrent upstream git operations for this source.
+  final int maxConcurrentFetches;
+
+  /// Longest time one upstream git command (ls-remote, fetch) may run.
+  final Duration commandTimeout;
+
+  const GitSourceConfig({
+    required this.id,
+    required this.baseUrl,
+    required this.repositories,
+    this.auth = const UpstreamAuth(),
+    this.branchTtl = const Duration(minutes: 1),
+    this.tagTtl = const Duration(days: 1),
+    this.tagPolicy = TagPolicy.follow,
+    this.staleIfError = Duration.zero,
+    this.maxConcurrentFetches = 4,
+    this.commandTimeout = const Duration(minutes: 10),
+  });
+
+  /// Whether [repository] (`owner/repo`, no `.git`) is allowed.
+  bool allows(String repository) => repositories.any(
+    (pattern) => matchRepositoryPattern(pattern, repository),
+  );
+
+  /// The upstream clone URL of [repository].
+  Uri repositoryUrl(String repository) => baseUrl.resolve('$repository.git');
+}
+
+/// Matches a repository path against a pattern of `/`-separated segments:
+/// `*` matches one whole segment, `**` any number of segments (at least
+/// one), anything else literally (case-insensitive, as git hosts are).
+bool matchRepositoryPattern(String pattern, String repository) {
+  final p = pattern.toLowerCase().split('/');
+  final r = repository.toLowerCase().split('/');
+  bool match(int i, int j) {
+    if (i == p.length) return j == r.length;
+    if (p[i] == '**') {
+      for (var k = j + 1; k <= r.length; k++) {
+        if (match(i + 1, k)) return true;
+      }
+      return false;
+    }
+    if (j == r.length) return false;
+    return (p[i] == '*' || p[i] == r[j]) && match(i + 1, j + 1);
+  }
+
+  return match(0, 0);
+}
+
+/// Matches a package name against a glob with `*` (any characters).
+bool matchNamePattern(String pattern, String name) {
+  final regex = RegExp(
+    '^${pattern.split('*').map(RegExp.escape).join('.*')}\$',
+  );
+  return regex.hasMatch(name);
+}
+
+/// Where one package of a git view lives.
+@immutable
+class GitPackageSpec {
+  /// Repository path on the git source (`acme/acme_core`).
+  final String repository;
+
+  /// Directory of the package inside the repository (`''` for the root).
+  final String path;
+
+  /// Tag pattern containing `{{version}}`; `null` uses the view default.
+  final String? tagPattern;
+
+  /// Branches exposed as prerelease snapshots; `null` uses the view default.
+  final List<String>? snapshotBranches;
+
+  const GitPackageSpec({
+    required this.repository,
+    this.path = '',
+    this.tagPattern,
+    this.snapshotBranches,
+  });
+}
+
+/// The naming convention of a git view: packages whose names match
+/// [names] live in repository [repositoryTemplate] (with `{{package}}`).
+@immutable
+class GitConvention {
+  final String repositoryTemplate;
+  final List<String> names;
+
+  const GitConvention({required this.repositoryTemplate, required this.names});
+}
+
+/// A Hosted Pub repository built from git repositories: tags (and branch
+/// snapshots) become package versions.
+@immutable
+class GitViewConfig {
+  /// Unique id (shared namespace with [UpstreamConfig.id]).
+  final String id;
+
+  /// The [GitSourceConfig.id] providing repositories and credentials.
+  final String sourceId;
+
+  /// Default tag pattern, containing `{{version}}`.
+  final String tagPattern;
+
+  /// Explicitly configured packages.
+  final Map<String, GitPackageSpec> packages;
+
+  final GitConvention? convention;
+
+  /// Default branches exposed as prerelease snapshots.
+  final List<String> snapshotBranches;
+
+  /// How long retracted, never-downloaded snapshots stay listed.
+  final Duration snapshotRetention;
+
+  /// How long a package's version list is served before rescanning git.
+  final Duration metadataTtl;
+
+  /// Archive size limit.
+  final int maxArchiveBytes;
+
+  const GitViewConfig({
+    required this.id,
+    required this.sourceId,
+    this.tagPattern = 'v{{version}}',
+    this.packages = const {},
+    this.convention,
+    this.snapshotBranches = const [],
+    this.snapshotRetention = const Duration(days: 30),
+    this.metadataTtl = const Duration(minutes: 1),
+    this.maxArchiveBytes = 512 * 1024 * 1024,
+  });
+
+  /// Whether this view is responsible for [package]: it is listed, or its
+  /// name matches the convention. On merged routes, owned names are never
+  /// looked up elsewhere.
+  bool owns(String package) =>
+      packages.containsKey(package) ||
+      (convention?.names.any((p) => matchNamePattern(p, package)) ?? false);
+
+  /// Where [package] lives, or `null` when this view does not own it.
+  GitPackageSpec? specFor(String package) {
+    final explicit = packages[package];
+    if (explicit != null) return explicit;
+    final c = convention;
+    if (c == null || !c.names.any((p) => matchNamePattern(p, package))) {
+      return null;
+    }
+    return GitPackageSpec(
+      repository: c.repositoryTemplate.replaceAll('{{package}}', package),
+    );
+  }
 }
 
 /// A bearer token accepted by the relay itself.
@@ -290,8 +493,14 @@ class RelayConfig {
   final SecurityConfig security;
   final Level logLevel;
 
-  /// Upstreams by id, in declaration order.
+  /// Hosted upstreams by id, in declaration order.
   final Map<String, UpstreamConfig> upstreams;
+
+  /// Git-backed hosted views by id.
+  final Map<String, GitViewConfig> gitViews;
+
+  /// Git sources by id.
+  final Map<String, GitSourceConfig> gitSources;
 
   /// Routes sorted longest prefix first, so the most specific one matches.
   final List<RouteConfig> routes;
@@ -302,17 +511,35 @@ class RelayConfig {
     this.security = const SecurityConfig(),
     this.logLevel = Level.INFO,
     required this.upstreams,
+    this.gitViews = const {},
+    this.gitSources = const {},
     required List<RouteConfig> routes,
   }) : routes = List<RouteConfig>.unmodifiable(
          <RouteConfig>[...routes]
            ..sort((a, b) => b.prefix.length - a.prefix.length),
        );
 
+  /// The id of the upstream or git view that serves [package] on [route]:
+  /// the first git view that owns the name, else the route's last id when
+  /// that is not a git view (a git view only serves names it owns).
+  String? sourceFor(RouteConfig route, String package) {
+    for (final id in route.upstreamIds) {
+      final view = gitViews[id];
+      if (view == null) return id;
+      if (view.owns(package)) return id;
+    }
+    return null;
+  }
+
   /// Every secret in the configuration, so log redaction can scrub their
   /// values wherever they appear.
   Iterable<Secret> get secrets sync* {
     for (final upstream in upstreams.values) {
       final token = upstream.auth.token;
+      if (token != null) yield token;
+    }
+    for (final source in gitSources.values) {
+      final token = source.auth.token;
       if (token != null) yield token;
     }
     for (final token in security.tokens) {

@@ -58,7 +58,21 @@ class FileSystemBlobStore implements BlobStore {
     _sizesCache.clear();
     _totalSize = 0;
     var swept = 0;
-    await for (final entity in root.list(recursive: true, followLinks: false)) {
+    // Top-level directories whose name starts with "." are not blobs (keys
+    // never start with "."): the relay keeps git mirrors in
+    // `.git-mirrors`, which must be neither counted nor swept.
+    Stream<FileSystemEntity> entities() async* {
+      await for (final top in root.list(followLinks: false)) {
+        if (top is Directory) {
+          if (p.basename(top.path).startsWith('.')) continue;
+          yield* top.list(recursive: true, followLinks: false);
+        } else {
+          yield top;
+        }
+      }
+    }
+
+    await for (final entity in entities()) {
       if (entity is! File) continue;
       if (p.basename(entity.path).contains(partialMarker)) {
         try {

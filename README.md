@@ -1,42 +1,171 @@
 # pub_relay
 
-A caching proxy for Dart and Flutter package repositories.
+[![pub package](https://img.shields.io/pub/v/pub_relay.svg?logo=dart&logoColor=00b9fc)](https://pub.dev/packages/pub_relay)
+[![Null Safety](https://img.shields.io/badge/null-safety-brightgreen)](https://dart.dev/null-safety)
+[![Dart CI](https://github.com/gmpassos/pub_relay/actions/workflows/dart.yml/badge.svg?branch=main)](https://github.com/gmpassos/pub_relay/actions/workflows/dart.yml)
+[![codecov](https://codecov.io/gh/gmpassos/pub_relay/branch/main/graph/badge.svg)](https://codecov.io/gh/gmpassos/pub_relay)
+[![GitHub Tag](https://img.shields.io/github/v/tag/gmpassos/pub_relay?logo=git&logoColor=white)](https://github.com/gmpassos/pub_relay/releases)
+[![New Commits](https://img.shields.io/github/commits-since/gmpassos/pub_relay/latest?logo=git&logoColor=white)](https://github.com/gmpassos/pub_relay/network)
+[![Last Commits](https://img.shields.io/github/last-commit/gmpassos/pub_relay?logo=git&logoColor=white)](https://github.com/gmpassos/pub_relay/commits/main)
+[![Pull Requests](https://img.shields.io/github/issues-pr/gmpassos/pub_relay?logo=github&logoColor=white)](https://github.com/gmpassos/pub_relay/pulls)
+[![Code size](https://img.shields.io/github/languages/code-size/gmpassos/pub_relay?logo=github&logoColor=white)](https://github.com/gmpassos/pub_relay)
+[![License](https://img.shields.io/github/license/gmpassos/pub_relay?logo=open-source-initiative&logoColor=green)](https://github.com/gmpassos/pub_relay/blob/main/LICENSE)
 
-`pub_relay` sits between `dart pub` / `flutter pub` and your package
-repositories (pub.dev, OnePub, any private repository that implements the
-[Hosted Pub Repository Specification v2][spec]). It caches package metadata
-and archives on disk, so CI runners download each package version **once**
-instead of on every build.
+A **caching proxy for Dart and Flutter package repositories**, written in
+**pure Dart**. pub_relay sits between `dart pub` / `flutter pub` and your
+package sources:
+- pub.dev
+- OnePub
+- any repository that implements the [Hosted Pub Repository Specification v2][spec]
+- **GitHub, GitLab and other git hosts**
 
-- **Transparent:** clients only set `PUB_HOSTED_URL`. Package contents,
-  pubspecs and `archive_sha256` hashes pass through unchanged, and lockfile
-  hashes still verify.
-- **Several repositories at once:** each upstream is served under its own path
-  prefix and cached in its own namespace, so `foo 1.0.0` from pub.dev is never
-  confused with `foo 1.0.0` from a private repository.
-- **Built for CI concurrency:** twenty runners missing the same archive at
-  once cause one upstream download. Archives are streamed from disk.
-- **Safe:**
-  - Archives are SHA-256 verified before they are cached and re-checked
-    before they are served.
-  - Writes are atomic, so a partial download is never visible to clients.
-  - The relay only talks to allowlisted hosts.
-  - Upstream credentials never leave the relay.
-- **Observable:** health, JSON statistics and Prometheus metrics, per
-  upstream: hit ratio, bandwidth saved, upstream latency, failures.
-- **Pure Dart:** a single executable, with no external proxy, database or
-  runtime.
+It caches what CI runners download, so each package version and each git
+commit crosses the network **once**, not on every build.
+
+```text
+                         ┌──► pub.dev
+dart pub / flutter pub ──► pub_relay ──┼──► OnePub, private hosted repositories
+        (CI runners)      (one cache)  └──► GitHub / GitLab (git deps + git-backed packages)
+```
+
+```sh
+pub_relay serve --port 8080                                        # on a server
+export PUB_HOSTED_URL=https://pub-relay.example.com                # on every runner
+pub_relay setup-client --url https://pub-relay.example.com         # git deps + tokens, one step
+dart pub get
+```
+
+It is **transparent**:
+- Clients set `PUB_HOSTED_URL`, and git's `insteadOf` redirects `git:`
+  dependencies.
+- pubspecs don't change, and archives and `sha256` hashes are passed through
+  untouched.
+- **One relay token** covers hosted packages and private git repositories
+  alike.
+
+It can also serve git repositories as a **hosted repository**, like OnePub
+but backed by GitHub. Tags become versions, so private packages use plain
+`^1.4.0` constraints.
 
 [spec]: https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md
+
+## API Documentation
+
+See the [API Documentation][api_doc] for embedding the relay
+(`PubRelayServer`, `RelayConfig`, `BlobStore`, …).
+
+[api_doc]: https://pub.dev/documentation/pub_relay/latest/
+
+## Features
+
+- **Transparent relay.** Clients only set `PUB_HOSTED_URL`. Package contents,
+  pubspecs and `archive_sha256` hashes pass through unchanged; only archive
+  URLs are rewritten to point back at the relay, so lockfile hashes still
+  verify.
+- **Many repositories at once.** pub.dev, OnePub and private hosted
+  repositories are served side by side under path prefixes. Each has its own
+  cache namespace, so `foo 1.0.0` from pub.dev is never confused with
+  `foo 1.0.0` from a private repository.
+- **Git repositories.**
+  - GitHub, GitLab, Gitea and other hosts are mirrored and served read-only
+    over git smart-HTTP.
+  - `git:` dependencies go through the relay with a git `insteadOf` rule.
+  - Repositories are allowlisted by organization or by repository.
+  - Branches are revalidated cheaply (`ls-remote`, then a fetch only on
+    change), and tags under a `follow` or `pin` policy.
+  - Every commit a client received stays available, even after a force-push
+    upstream.
+- **Git repositories as hosted packages.**
+  - A *git view* turns tags into versions and branch heads into prerelease
+    snapshots.
+  - Versions are frozen at their first commit. A moved tag gets `retracted`
+    instead of silently changing.
+  - Archives are built deterministically with `dart pub publish`'s file
+    selection, so the same commit always gives the same bytes and `sha256`.
+  - Merged routes serve your packages and pub.dev from one URL, without
+    dependency confusion.
+- **Built for CI concurrency.** Simultaneous misses for the same archive,
+  listing or repository share one upstream request. Twenty runners cost one
+  download. Archives are streamed from disk.
+- **Integrity first.** Archives are SHA-256-verified before they are
+  cached and re-checked before they are served. Writes are atomic, so a
+  partial download is never visible. Corrupted cache entries are detected
+  and repaired.
+- **Reliable.**
+  - Retries use exponential backoff with jitter and honour `Retry-After`.
+  - Connect, response and idle timeouts apply.
+  - Invalid upstream responses are never cached.
+  - Cached content keeps being served while an upstream is down, and an
+    opt-in `stale_if_error` extends this to expired listings.
+- **Secure.**
+  - **Relay tokens** have per-upstream scopes, and admin tokens guard
+    stats.
+  - **Upstream credentials** are held by the relay, or forwarded per client
+    with per-credential authorization (passthrough).
+  - **Allowlisted hosts and guarded redirects** prevent the relay from being
+    used as an open proxy (SSRF).
+  - **Credentials are scoped** to the upstream's origin, and secrets are read
+    from env vars or files and redacted from logs.
+- **One-step CI setup.** `pub_relay setup-client` configures pub tokens, git
+  `insteadOf` rules and a credential helper that reads the token from the
+  environment. The token is never written to disk.
+- **Observable.**
+  - `/-/health`, `/-/stats` (JSON) and `/-/metrics` (Prometheus).
+  - Hit ratio, bandwidth saved, upstream latency, failures and cache size,
+    per upstream and per git source.
+- **Pure Dart.** A single executable, with no proxy, database or runtime to
+  install. Git sources additionally use the `git` CLI (2.31 or newer).
+- **Tested.** Unit and integration tests run against mock repositories that
+  inject failures, plus a real `dart pub get` through the relay, real
+  `git clone`s, and a live pub.dev smoke test.
+
+## Architecture
+
+```text
+                 HTTP (Pub API v2 + git smart-HTTP)
+                                │
+                          PubRelayServer
+            routing · client auth · access control · limits
+                                │
+        ┌───────────────────────┼───────────────────────┐
+        │                       │                       │
+ Hosted upstreams          Git views               Git sources
+ (pub.dev, OnePub)    (tags → versions)        (mirrors, /git/…)
+        │                       │                       │
+ metadata + archive     registry + archive       MirrorManager
+ caches (BlobStore)     builder (BlobStore)     (git CLI, bare repos)
+        │                       └───────────┬───────────┘
+  UpstreamClient                       GitRunner
+ (retries, limits,                (sanitized git process)
+  guarded redirects)
+```
+
+```text
+lib/
+├── pub_relay.dart          # public API: PubRelayServer, RelayConfig, BlobStore, stats
+└── src/
+    ├── config/             # YAML model, loader with path-precise validation, units
+    ├── server/             # HTTP dispatch, routing, client auth, public URL, responses
+    ├── pub/                # Pub API paths, listings and URL rewriting, semver
+    ├── upstream/           # hosted upstream client: retries, timeouts, redirects
+    ├── cache/              # BlobStore (filesystem), metadata and archive caches
+    ├── git/                # git runner, mirrors, smart-HTTP, git views, archive builder
+    ├── stats/              # counters, latency histograms, Prometheus format
+    ├── cli/                # serve, check-config, stats, health, setup-client
+    └── util/               # in-flight dedup, semaphore, redactor, IP networks, home dir
+```
 
 ## Contents
 
 - [Quick start](#quick-start)
+- [Configuration examples](#configuration-examples)
 - [Installation](#installation)
 - [Running the server](#running-the-server)
 - [Configuring Dart and Flutter clients](#configuring-dart-and-flutter-clients)
 - [`PUB_HOSTED_URL` vs explicit `hosted:` dependencies](#pub_hosted_url-vs-explicit-hosted-dependencies)
 - [Multiple repositories and OnePub](#multiple-repositories-and-onepub)
+- [Git repositories (GitHub, GitLab, …)](#git-repositories-github-gitlab-)
+- [Git repositories as hosted packages](#git-repositories-as-hosted-packages)
 - [Configuration reference](#configuration-reference)
 - [Caching behaviour](#caching-behaviour)
 - [Authentication and security](#authentication-and-security)
@@ -44,6 +173,9 @@ instead of on every build.
 - [Monitoring](#monitoring)
 - [Troubleshooting](#troubleshooting)
 - [Embedding](#embedding)
+- [How it works](#how-it-works)
+- [Roadmap](#roadmap)
+- [Running the example and tests](#running-the-example-and-tests)
 
 ## Quick start
 
@@ -64,6 +196,288 @@ Without a configuration file the relay serves pub.dev only, with sensible
 defaults, and caches in `~/.pub_relay/cache`. To configure it, put a
 `pub_relay.yaml` in `~/.pub_relay/` (`%USERPROFILE%\pub_relay\` on Windows).
 See [Where the configuration and cache live](#where-the-configuration-and-cache-live).
+
+## Configuration examples
+
+Each case shows the relay's `pub_relay.yaml`, a project's `pubspec.yaml`,
+and the client side. Secrets always come from environment variables (or
+files), never from the YAML itself.
+
+### 1. Cache pub.dev for CI
+
+The smallest setup, which needs no file at all. To pin the address and cache
+location:
+
+```yaml
+# ~/.pub_relay/pub_relay.yaml
+server:
+  port: 8080
+  public_url: https://pub-relay.example.com
+cache:
+  directory: /var/cache/pub_relay
+```
+
+```yaml
+# pubspec.yaml: unchanged
+dependencies:
+  http: ^1.2.0
+```
+
+```sh
+export PUB_HOSTED_URL=https://pub-relay.example.com
+dart pub get
+```
+
+### 2. pub.dev plus OnePub
+
+pub.dev stays on `/`, and OnePub gets its own prefix. The relay holds a
+OnePub CI token, so clients never see it.
+
+```yaml
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+  - id: onepub
+    url: https://onepub.dev/api/soaddavuhn/
+    auth:
+      token_env: ONEPUB_TOKEN
+    cache:
+      metadata_ttl: 2m
+routes:
+  - prefix: /onepub/
+    upstream: onepub
+```
+
+```yaml
+dependencies:
+  http: ^1.2.0                     # pub.dev, via PUB_HOSTED_URL
+  message_hub:
+    hosted: https://pub-relay.example.com/onepub/
+    version: ^2.0.1
+```
+
+```sh
+export PUB_HOSTED_URL=https://pub-relay.example.com
+dart pub get
+```
+
+### 3. A private hosted repository, per-user access (passthrough)
+
+Each developer or CI job uses their own token for the private repository.
+The relay forwards it, checks access upstream for each credential, and still
+shares the cache.
+
+```yaml
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+  - id: internal
+    url: https://pub.internal.example.com/
+    allowed_hosts: [artifacts.internal.example.com]   # where its archives live
+    auth:
+      mode: passthrough
+      auth_cache_ttl: 60s
+routes:
+  - prefix: /internal/
+    upstream: internal
+```
+
+```yaml
+dependencies:
+  billing_client:
+    hosted: https://pub-relay.example.com/internal/
+    version: ^3.0.0
+```
+
+```sh
+# The token for the private repository, stored for the relay prefix:
+dart pub token add https://pub-relay.example.com/internal/ --env-var INTERNAL_PUB_TOKEN
+```
+
+### 4. `git:` dependencies from GitHub (private repositories)
+
+The pubspecs and lockfiles keep the original GitHub URLs. git redirects them
+to the relay, which mirrors the allowlisted repositories with its own GitHub
+token.
+
+```yaml
+git:
+  sources:
+    - id: github
+      url: https://github.com/
+      repositories: [acme/*, acme-labs/build_tools]
+      auth:
+        token_env: GITHUB_TOKEN        # fine-grained PAT, read-only contents
+      branch_ttl: 1m
+      tag_policy: follow
+auth:
+  tokens:
+    - name: ci
+      token_env: PUB_RELAY_CI_TOKEN
+```
+
+```yaml
+dependencies:
+  acme_utils:
+    git:
+      url: https://github.com/acme/acme_utils.git
+      ref: v1.4.0
+  build_tools:
+    git:
+      url: git@github.com:acme-labs/build_tools.git   # ssh URLs work too
+      ref: main
+```
+
+```sh
+export PUB_RELAY_TOKEN=...            # the relay's "ci" token
+pub_relay setup-client --url https://pub-relay.example.com
+dart pub get
+```
+
+### 5. GitHub repositories as hosted packages, on the default route
+
+This is the OnePub experience backed by GitHub: tags become versions, and
+`main` becomes prerelease snapshots. Your package names (`acme_*`) come from
+GitHub and are never looked up on pub.dev; everything else comes from
+pub.dev, all through one URL.
+
+```yaml
+git:
+  sources:
+    - id: github
+      url: https://github.com/
+      repositories: [acme/*]
+      auth:
+        token_env: GITHUB_TOKEN
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+  - id: acme-packages
+    git:
+      source: github
+      convention:                       # acme_foo lives in github.com/acme/acme_foo
+        repository: "acme/{{package}}"
+        names: ["acme_*"]
+      tag_pattern: "v{{version}}"
+      snapshot_branches: [main]
+routes:
+  - prefix: /
+    upstreams: [acme-packages, pub-dev]
+auth:
+  tokens:
+    - name: ci
+      token_env: PUB_RELAY_CI_TOKEN
+```
+
+```yaml
+dependencies:
+  acme_core: ^1.4.0          # tag v1.4.x of github.com/acme/acme_core
+  acme_ui: ^2.1.0-dev        # also accepts snapshots of main
+  http: ^1.2.0               # pub.dev
+```
+
+```sh
+export PUB_HOSTED_URL=https://pub-relay.example.com
+dart pub token add https://pub-relay.example.com --env-var PUB_RELAY_TOKEN
+dart pub get
+```
+
+Releasing is just `git tag v1.5.0 && git push --tags`. The version appears
+within `metadata_ttl`.
+
+### 6. A monorepo, OnePub-style prefix
+
+Several packages live in one repository, each with its own tag pattern,
+served on a separate prefix.
+
+```yaml
+git:
+  sources:
+    - id: github
+      url: https://github.com/
+      repositories: [acme/flutter-monorepo]
+      auth:
+        token_env: GITHUB_TOKEN
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+  - id: acme
+    git:
+      source: github
+      packages:
+        acme_ui:
+          repository: acme/flutter-monorepo
+          path: packages/acme_ui
+          tag_pattern: "acme_ui-v{{version}}"
+        acme_theme:
+          repository: acme/flutter-monorepo
+          path: packages/acme_theme
+          tag_pattern: "acme_theme-v{{version}}"
+routes:
+  - prefix: /acme/
+    upstream: acme
+```
+
+```yaml
+dependencies:
+  acme_ui:
+    hosted: https://pub-relay.example.com/acme/
+    version: ^2.0.0
+```
+
+```sh
+git tag acme_ui-v2.0.0 && git push --tags      # publishes acme_ui 2.0.0
+```
+
+### 7. A locked-down shared relay behind a reverse proxy
+
+TLS terminates at the proxy. Tokens are scoped, stats need an admin token,
+and only internal networks may connect.
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8080
+  public_url: https://pub-relay.example.com
+  trust_proxy_headers: true      # the proxy sets X-Forwarded-*
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+  - id: onepub
+    url: https://onepub.dev/api/soaddavuhn/
+    auth:
+      token_env: ONEPUB_TOKEN
+auth:
+  required: true
+  tokens:
+    - name: ci
+      token_env: PUB_RELAY_CI_TOKEN
+    - name: contractors
+      token_file: /run/secrets/contractor_token
+      upstreams: [pub-dev]         # no access to the OnePub route
+    - name: ops
+      token_env: PUB_RELAY_ADMIN_TOKEN
+      admin: true
+security:
+  allowed_networks: [10.0.0.0/8, 192.168.0.0/16]
+  stats_require_admin: true
+```
+
+```sh
+dart pub token add https://pub-relay.example.com --env-var PUB_RELAY_TOKEN
+pub_relay stats --url https://pub-relay.example.com --token "$PUB_RELAY_ADMIN_TOKEN"
+```
+
+### 8. A throwaway relay inside one CI job
+
+No server to run: start the relay in the job and persist its cache with the
+CI cache. See [Relay inside the job](#relay-inside-the-job).
+
+```sh
+pub_relay serve --host 127.0.0.1 --port 8080 --cache-dir ~/.pub_relay_cache &
+export PUB_HOSTED_URL=http://127.0.0.1:8080
+dart pub get
+```
 
 ## Installation
 
@@ -324,6 +738,171 @@ routes:            # optional; without it, non-default upstreams get /<id>/
 A complete example with pub.dev, OnePub and a private repository using
 passthrough is in [`example/pub_relay.yaml`](example/pub_relay.yaml).
 
+## Git repositories (GitHub, GitLab, …)
+
+`dart pub` fetches `git:` dependencies with the `git` command: it runs
+`git clone --mirror` and `git fetch`. pub_relay mirrors allowlisted
+repositories and serves them over git's smart-HTTP protocol, read-only,
+under `/git/<host>/<owner>/<repo>`.
+
+Clients redirect repositories with git's `insteadOf`, the git equivalent of
+`PUB_HOSTED_URL`. **pubspecs and `pubspec.lock` don't change**: the lockfile
+keeps the original URL, and git rewrites it below pub.
+
+```yaml
+git:
+  sources:
+    - id: github-acme
+      url: https://github.com/
+      repositories:            # allowlist: org/*, org/repo, group/** (nested)
+        - acme/*
+        - acme-labs/build_tools
+      auth:
+        mode: token            # none | token | passthrough
+        token_env: GITHUB_TOKEN
+        username: x-access-token   # GitHub; GitLab uses oauth2
+      branch_ttl: 1m
+      tag_ttl: 1d
+      tag_policy: follow       # follow | pin
+      stale_if_error: 0s
+```
+
+On the client (a CI runner):
+
+```bash
+git config --global url."https://relay.example.com/git/github.com/acme/".insteadOf "https://github.com/acme/"
+git config --global url."https://relay.example.com/git/github.com/acme/".insteadOf "git@github.com:acme/"
+```
+
+Or let the relay configure it: `pub_relay setup-client` (see
+[GitHub Actions](#github-actions-and-other-ci)).
+
+**How the cache treats git content:**
+
+| Content | Mutability | Relay behaviour |
+|---|---|---|
+| Commits | immutable | Kept forever. Every commit a client received is pinned (`refs/pub-relay/keep/<sha>`), so a force-push or deleted tag upstream never breaks a lockfile. |
+| Branches | change at any time | Served from the mirror for `branch_ttl` (default `1m`). Then one cheap `git ls-remote` compares refs, and `git fetch` runs only if something changed. Only new objects are transferred. |
+| Tags | normally fixed, but can be moved or deleted | Compared on every revalidation. With `tag_policy: follow` (the default) a moved or deleted tag is mirrored, logged, and counted in `tag_changes`. `pin` keeps serving the first-seen commit. |
+
+Other behaviour:
+
+- Concurrent requests for one repository share one `ls-remote` or `fetch`.
+- If the host is down, the mirror is served only within `stale_if_error`.
+  Otherwise the client gets a `502`.
+- Repositories outside the allowlist get `404`, and pushes get `403`.
+
+**Requirements and security:**
+
+- The relay host needs `git` 2.31 or newer. The relay refuses to start when
+  git sources are configured but git is missing.
+- git runs with an isolated environment: no user or system git config, no
+  prompts, https only, and no redirects to other hosts.
+- Upstream credentials reach git through environment-based configuration,
+  never on the command line, where `ps` would show them.
+- Mirrors live in `<cache>/.git-mirrors/`.
+
+**Client authentication:** the relay accepts its token as
+`Authorization: Bearer <token>` (set with `http.extraHeader`), or as the
+password of Basic credentials. git credential helpers send Basic. Without
+credentials, the relay answers `401` with a Basic challenge, so git asks its
+credential helper.
+
+**Passthrough:** with `mode: passthrough`, each client's own credential is
+forwarded and checked upstream (cached for `auth_cache_ttl`). Access fails
+closed when the host is unreachable.
+
+## Git repositories as hosted packages
+
+A **git view** serves git repositories as a Hosted Pub repository, like
+OnePub but backed by GitHub or another git host. Tags become package versions,
+so pubspecs use plain version constraints instead of `git:` dependencies, and
+`dart pub token add` with the relay token is the only setup.
+
+```yaml
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+  - id: acme-packages
+    git:
+      source: github-acme            # a git.sources id: credentials + mirrors
+      tag_pattern: "v{{version}}"    # default tag → version rule
+      packages:                      # explicit list
+        acme_core: acme/acme_core
+        acme_ui:                     # a package inside a monorepo
+          repository: acme/flutter-monorepo
+          path: packages/acme_ui
+          tag_pattern: "acme_ui-v{{version}}"
+          snapshot_branches: [main]
+      convention:                    # optional: one package per repository
+        repository: "acme/{{package}}"
+        names: ["acme_*"]
+      snapshot_branches: []          # default for packages (e.g. [main])
+      snapshot_retention: 30d
+      metadata_ttl: 1m
+
+routes:
+  - prefix: /                        # merged: owned names from git, the rest from pub.dev
+    upstreams: [acme-packages, pub-dev]
+  - prefix: /acme/                   # or a separate, OnePub-style prefix
+    upstream: acme-packages
+```
+
+**pubspecs:**
+
+```yaml
+# Merged default route: only PUB_HOSTED_URL is needed, also for dependencies
+# between your own packages.
+dependencies:
+  acme_core: ^1.4.0          # tag v1.4.x of github.com/acme/acme_core
+  acme_ui: ^2.0.0-dev        # also matches main snapshots (prereleases)
+  http: ^1.2.0               # pub.dev
+
+# Separate prefix (OnePub-style).
+dependencies:
+  acme_core:
+    hosted: https://relay.example.com/acme/
+    version: ^1.4.0
+```
+
+**Rules:**
+
+- **Owned names.** On a merged route, a view *owns* the names it lists and
+  the names matching `convention.names`. Owned names are served only from
+  git; if the repository is missing, the answer is `404`. They are never
+  looked up on pub.dev, which prevents dependency confusion. All other names
+  go to the next upstream. Only git views may come before another upstream
+  in `upstreams:`.
+- **Tags.** A tag matching the pattern becomes a version if that commit's
+  `pubspec.yaml` (at `path`) has the same `name` and `version`, and the
+  package has no `path:` dependencies. Mismatches are skipped, logged, and
+  counted in `skipped_versions`.
+- **Frozen versions.** A listed version always serves the commit it was
+  first listed with, so archives and the `sha256` in lockfiles never change.
+  If its tag is moved or deleted upstream, the version is still served from
+  the original commit and marked **`retracted`**: new resolutions avoid it,
+  and locked builds keep working.
+- **Branch snapshots.** The head of each branch in `snapshot_branches`
+  becomes a prerelease such as `1.5.0-dev.main.20261216221030.ga1b2c3d`. The
+  base is the pubspec version, followed by the branch name, the commit time
+  in UTC and the short sha, so the same commit always gives the same version.
+  - When the branch moves on, the previous snapshot is **retracted**, so
+    `^1.5.0-dev` picks the newest one.
+  - A retracted snapshot that nobody downloaded is dropped after
+    `snapshot_retention`. Downloaded ones stay, because a lockfile may
+    point at them.
+- **Archives.** The relay builds each archive from the commit with
+  `dart pub publish`'s file selection: `.pubignore` / `.gitignore`, no
+  dot-files, no `pubspec.lock`. Matching is always case-sensitive, unlike
+  pub on macOS and Windows.
+  - Builds are **deterministic**: the same commit gives byte-identical
+    archives. Each archive is built on first download and cached
+    permanently, and the listing then publishes its `archive_sha256`.
+  - Back up the cache directory. It holds the registry of frozen versions
+    (`<cache>/<view id>/registry/`) and the archives.
+- **Freshness.** New tags and snapshots appear within `metadata_ttl`, plus
+  the source's `branch_ttl`.
+
 ## Configuration reference
 
 Durations are written like `500ms`, `30s`, `10m`, `2h` or `1d`. Sizes are
@@ -365,6 +944,20 @@ typo is caught rather than silently ignored.
 | `security.allowed_networks` | everyone | Client CIDRs allowed to connect. |
 | `security.stats_require_admin` | `false` | Whether `/-/stats` and `/-/metrics` need an admin token. |
 | `security.allow_inline_secrets` | `false` | Allow `token:` values written directly in the file. |
+| `routes[].upstreams` | none | Several ids for one prefix, used instead of `upstream`. Git views first: each serves only the package names it owns. The last id may be a hosted upstream. |
+| `git.sources[].id` / `url` | required | A git host (`https://github.com/`). Must be `https` unless `allow_http: true`. |
+| `git.sources[].repositories` | required | Allowlist: `org/*`, `org/repo`, `group/**`, `*`. |
+| `git.sources[].auth` | `none` | `mode` (`none`, `token`, `passthrough`), `token_env`/`token_file`, `username` (default `x-access-token`). |
+| `git.sources[].branch_ttl` / `tag_ttl` | `1m` / `1d` | How long refs are served from the mirror before revalidating. |
+| `git.sources[].tag_policy` | `follow` | `follow` mirrors moved or deleted tags; `pin` keeps the first-seen commit. |
+| `git.sources[].stale_if_error` | `0s` | How long past `branch_ttl` a mirror may be served while the host fails. |
+| `git.sources[].max_concurrent_fetches` / `command_timeout` | `4` / `10m` | Upstream git concurrency and per-command timeout. |
+| `upstreams[].git.source` | required | For a git view: the git source to read. |
+| `upstreams[].git.packages` | none | `name: org/repo`, or `{repository, path, tag_pattern, snapshot_branches}`. |
+| `upstreams[].git.convention` | none | `{repository: "org/{{package}}", names: [patterns]}`. |
+| `upstreams[].git.tag_pattern` | `v{{version}}` | How tags map to versions. |
+| `upstreams[].git.snapshot_branches` / `snapshot_retention` | `[]` / `30d` | Branches exposed as prereleases, and how long unused superseded ones stay listed. |
+| `upstreams[].git.metadata_ttl` / `max_archive_size` | `1m` / `cache.max_archive_size` | Listing freshness, and the largest archive built. |
 
 ## Caching behaviour
 
@@ -514,6 +1107,39 @@ jobs:
 For Flutter, use `subosito/flutter-action` and `flutter pub get` in the same
 way. `PUB_HOSTED_URL` applies to both.
 
+### One step for hosted packages and git repositories
+
+`pub_relay setup-client` asks the relay (`/-/client-config`) which hosted
+routes and git sources your token may use, then configures the runner:
+
+- `dart pub token add` for each hosted URL;
+- a git `insteadOf` rewrite for each allowlisted organization or repository,
+  covering both `https://` and `git@host:` URLs;
+- a git credential helper for the relay. It reads the token from the
+  environment variable whenever git needs it, so **the token is never written
+  to disk**. Only the variable's name is stored.
+
+```yaml
+    env:
+      PUB_RELAY_TOKEN: ${{ secrets.PUB_RELAY_TOKEN }}
+      PUB_HOSTED_URL: https://pub-relay.example.com
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+      - run: dart pub global activate pub_relay
+      - run: pub_relay setup-client --url https://pub-relay.example.com
+      - run: dart pub get       # hosted packages and git: dependencies via the relay
+```
+
+`--dry-run` prints the commands instead. `--no-git` and `--no-pub` skip a
+part, and `--token-env` names a different variable.
+
+> git matches `insteadOf` rules by plain URL prefix. For an exact-repository
+> pattern (`acme/tools`), setup-client therefore maps only
+> `…/acme/tools.git`. A bare `…/acme/tools` prefix would also capture
+> `acme/tools-extra`. Write those git URLs with `.git`, or prefer
+> organization patterns (`acme/*`), which redirect both forms.
+
 ### Relay inside the job
 
 The relay runs next to the job, and its cache is persisted with
@@ -557,17 +1183,32 @@ deduplication of in-flight downloads is what makes simultaneous builds cheap.
 
 ### GitLab CI, Jenkins and others
 
-Export `PUB_HOSTED_URL` in the job environment, and add the token with
-`dart pub token add <url> --env-var <VAR>` before `dart pub get`. Nothing else
-is CI-specific.
+Export `PUB_HOSTED_URL` in the job environment, and run
+`pub_relay setup-client --url <relay>` with the token in `$PUB_RELAY_TOKEN`
+(or only `dart pub token add <url> --env-var <VAR>` without git
+repositories) before `dart pub get`. Nothing else is CI-specific.
 
 ## Monitoring
 
 | Endpoint | Content |
 |---|---|
-| `GET /-/health` | `{"status": "ok", "version", "cache_writable", "uptime_seconds", "routes"}`. Returns `503` with status `degraded` when the cache cannot be written. Always open. |
-| `GET /-/stats` | JSON statistics, overall and per upstream. Can require an admin token. |
+| `GET /-/health` | `{"status": "ok", "version", "cache_writable", "uptime_seconds", "routes", "git"}`. Returns `503` with status `degraded` when the cache cannot be written. Always open. |
+| `GET /-/stats` | JSON statistics, overall, per upstream and per git source. Can require an admin token. |
 | `GET /-/metrics` | Prometheus text format. Can require an admin token. |
+| `GET /-/client-config` | The hosted URLs and git sources a token may use (for `pub_relay setup-client`). |
+
+Per git source, `/-/stats` reports (under `git_sources`):
+
+- requests
+- ref hits, revalidations and refreshes
+- mirrors created, and stale mirrors served
+- `ls-remote` and fetch counts and latency
+- bytes served and downloaded, and bandwidth saved
+- tag changes
+- mirror size
+
+Git views also report, under `git`, `tag_changes`, `skipped_versions` and
+`archives_built`.
 
 Statistics are kept overall and per upstream:
 
@@ -652,6 +1293,23 @@ archives keep working. To ride out longer outages for metadata, set
 `metadata_ttl`. Lower it for repositories you publish to often. A request for
 a specific new version triggers an immediate revalidation.
 
+**`Cannot start: git sources need the git executable`.** Install git 2.31 or
+newer on the relay host, or remove the `git:` sections.
+
+**A git tag is missing from a git view.** The tag's commit must have a
+`pubspec.yaml` (at the package's `path`) with the same name and the version
+from the tag, and no `path:` dependencies. The relay log names every skipped
+tag and the reason.
+
+**A version of a git view shows `retracted`.** Its tag was moved or deleted
+upstream, or, for a snapshot, the branch moved on. Locked builds keep
+working. Tag a new version to publish a change.
+
+**`git clone` through the relay asks for a password.** The relay wants its
+token. Run `pub_relay setup-client` (or add
+`http.extraHeader "Authorization: Bearer <token>"` for the relay URL), and
+make sure `$PUB_RELAY_TOKEN` is set where git runs.
+
 **Explicit `hosted:` dependencies bypass the relay.** This is expected; see
 [`PUB_HOSTED_URL` vs explicit `hosted:` dependencies](#pub_hosted_url-vs-explicit-hosted-dependencies).
 
@@ -690,14 +1348,101 @@ is the built-in implementation. Pass another store to
 `PubRelayServer.start(config, store: …)` to plug in a different backend, for
 example object storage.
 
-## Development
+## How it works
 
-```bash
-dart test                         # unit and integration tests
-dart test -t dart-client          # real `dart pub get` through the relay
-dart test -t network --run-skipped  # smoke test against the real pub.dev
+### Hosted packages
+
+1. `dart pub` asks the relay for `api/packages/<name>`.
+2. The route prefix picks the upstream. On a merged route, a git view that
+   owns the name wins.
+3. The relay checks its client token and its scopes.
+4. A fresh cached listing is served directly. An expired one is
+   revalidated with `If-None-Match`.
+5. Only `archive_url`s are rewritten, so they point back at the relay.
+6. The archive request downloads into a temp file while hashing it. The
+   relay checks the size and the published `archive_sha256`, then commits
+   atomically. Concurrent requests for the same archive wait for that one
+   download.
+
+### Git dependencies
+
+1. git's `insteadOf` turns `https://github.com/acme/x` into
+   `https://relay/git/github.com/acme/x`.
+2. On `info/refs`, the relay serves its mirror within `branch_ttl`.
+   Otherwise one `git ls-remote` compares refs, and `git fetch` runs only
+   when something changed.
+3. `git upload-pack` streams the pack from the mirror.
+4. The relay records each commit a client receives as a keep-ref, so the
+   commit outlives force-pushes upstream.
+
+### Git-backed packages
+
+1. A git view scans the mirror's tags (and snapshot branches).
+2. It validates each commit's `pubspec.yaml`, and records version → commit
+   in a persistent registry, where the version is frozen from then on.
+3. It serves the Pub API listing, with versions whose tag moved marked
+   `retracted`.
+4. On first download, it builds the archive from the commit's tree with
+   pub's file selection, as a deterministic tar.gz, and caches it
+   permanently.
+
+### Security envelope
+
+- The relay never fetches a URL a client supplies. It contacts only
+  configured upstreams and their allowlisted hosts, and follows redirects
+  hop by hop under the same rules.
+- Upstream credentials are sent only to the upstream's own origin. git
+  receives them through its environment, never on the command line.
+- Package names, versions, route prefixes and repository paths are
+  validated before they reach a file path or a URL.
+- The relay is read-only: publishing and pushes are refused.
+
+## Roadmap
+
+The `1.0.0` release covers:
+- relaying hosted repositories (pub.dev, OnePub, private ones)
+- mirroring git repositories
+- git-backed hosted packages
+- one-step CI setup
+
+Planned:
+- object-storage cache backends (S3 / GCS) behind the existing `BlobStore`
+  interface
+- cache eviction policies
+- GitHub App token minting for git sources
+- built-in TLS termination
+
+## Running the example and tests
+
+```sh
+dart pub get
+dart analyze
+dart test                            # unit + integration (mock repositories, real git)
+dart test -t dart-client             # real `dart pub get` through the relay
+dart test -t network --run-skipped   # smoke test against the real pub.dev
+dart run example/pub_relay_example.dart
 ```
 
-The tests run against local mock repositories (`test/support/mock_upstream.dart`)
-that inject failures: truncated or corrupt downloads, wrong hashes, timeouts,
-`5xx`/`429` responses, redirects and authentication.
+The tests run against local mock repositories (`test/support/`). They inject
+failures:
+- truncated or corrupt downloads
+- wrong hashes
+- timeouts
+- `5xx`/`429` responses
+- redirects
+- authentication failures
+
+Git tests serve real bare repositories through `git http-backend`. They skip
+themselves when `git` is missing.
+
+# Author
+
+Graciliano M. Passos: [gmpassos@GitHub][github].
+
+[github]: https://github.com/gmpassos
+
+## License
+
+[Apache License - Version 2.0][apache_license]
+
+[apache_license]: https://www.apache.org/licenses/LICENSE-2.0.txt

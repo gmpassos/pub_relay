@@ -58,7 +58,10 @@ jobs:
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
-          directory: ./coverage/
+          # Only the lcov report (test_with_coverage also writes
+          # coverage.json, which Codecov would pick up as a second report).
+          files: ./coverage/lcov.info
+          disable_search: true
           flags: unittests
           env_vars: OS,DART
           fail_ci_if_error: false
@@ -101,6 +104,7 @@ jobs:
           mkdir -p example/secrets
           echo "public-only-token-0123456789" > example/secrets/public_only.token
           ONEPUB_TOKEN=dummy \
+          GITHUB_TOKEN=dummy \
           PUB_RELAY_CI_TOKEN=ci-token-0123456789abcdef \
           PUB_RELAY_ADMIN_TOKEN=admin-token-0123456789abcdef \
             ./pub_relay check-config -c example/pub_relay.yaml

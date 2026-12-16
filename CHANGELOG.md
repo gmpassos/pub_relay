@@ -67,3 +67,45 @@ Initial release.
     defaults to `<home>/cache`.
   - The startup banner and `check-config` print which configuration file
     was used.
+- **Git repositories (`git.sources`).**
+  - GitHub, GitLab and other git hosts are mirrored and served read-only
+    over git smart-HTTP at `/git/<host>/<repository>`. Clients redirect
+    `git:` dependencies with `git config url.<relay>.insteadOf`, so pubspecs
+    and lockfiles are unchanged.
+  - Repositories are allowlisted by organization or by repository.
+  - Branches are revalidated with `git ls-remote` after `branch_ttl`, and
+    `git fetch` runs only on change.
+  - Tags are compared on every revalidation, under `tag_policy: follow` or
+    `pin`.
+  - Every served commit is pinned by a keep-ref, so a force-push upstream
+    never breaks a lockfile.
+  - Upstream auth modes are `none`, `token` (Basic with a configurable
+    username) and `passthrough`.
+  - Credentials reach git through the environment, never through argv. git
+    runs isolated: no user config, no prompts, https only, no redirects.
+  - The relay needs git 2.31 or newer.
+- **Git repositories as hosted packages (git views).**
+  - An `upstreams:` entry with `git:` serves repositories as a Hosted Pub
+    repository.
+  - Tags matching `tag_pattern` become versions after their pubspec is
+    validated.
+  - Branches in `snapshot_branches` become prerelease snapshots
+    (`1.5.0-dev.main.<commit time>.g<sha>`).
+  - Versions are frozen at their first commit. Moved or deleted tags and
+    superseded snapshots are marked `retracted`.
+  - Explicit package lists support monorepos (`path`, a per-package
+    `tag_pattern`), and a naming convention can cover many repositories.
+  - Archives are built deterministically with `dart pub publish`'s file
+    selection and cached permanently.
+- **Merged routes.** `routes[].upstreams: [view, …, upstream]`: a git view
+  serves only the names it owns, which are never looked up on pub.dev; all
+  other names go to the next upstream.
+- **One client authentication.** The relay accepts its token as Bearer, or
+  as the password of Basic credentials (git credential helpers). Git
+  requests get a Basic challenge.
+- **`pub_relay setup-client`.** Configures a CI runner from the relay's new
+  `/-/client-config` endpoint: `dart pub token add`, git `insteadOf`
+  rewrites, and a credential helper that reads the token from the
+  environment, so the token is never written to disk.
+- `/-/stats` reports git sources and git views, and `/-/health` the git
+  version.

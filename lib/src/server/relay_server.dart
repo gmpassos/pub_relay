@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:logging/logging.dart';
+import 'package:path/path.dart' as p;
 
 import '../cache/archive_cache.dart';
 import '../cache/blob_store.dart';
@@ -14,7 +15,12 @@ import '../cache/cache_layout.dart';
 import '../cache/file_system_blob_store.dart';
 import '../cache/metadata_cache.dart';
 import '../config/relay_config.dart';
+import '../git/git_http_handler.dart';
+import '../git/git_package_view.dart';
+import '../git/git_runner.dart';
+import '../git/mirror_manager.dart';
 import '../pub/media_types.dart';
+import '../pub/package_listing.dart';
 import '../pub/pub_paths.dart';
 import '../stats/prometheus_format.dart';
 import '../stats/relay_stats.dart';
@@ -69,6 +75,18 @@ class PubRelayServer {
 
   final Completer<void> _done = Completer();
 
+  /// Git-backed hosted views, by id.
+  final Map<String, GitPackageView> _views;
+
+  /// Serves `/git/…` when git sources are configured.
+  final GitHttpHandler? _git;
+
+  /// The git runner, when git sources are configured (for health).
+  final GitRunner? gitRunner;
+
+  /// Mirrors of git sources, when configured (for stats).
+  final MirrorManager? _mirrors;
+
   PubRelayServer._(
     this.config,
     this.stats,
@@ -77,7 +95,16 @@ class PubRelayServer {
     this._upstreams,
     this._auth,
     this.redactor,
+    this._views,
+    this._git,
+    this.gitRunner,
+    this._mirrors,
   );
+
+  /// Directory (inside the cache directory) holding git mirrors. Its name
+  /// starts with "." so the blob store never treats it as cache entries.
+  static String gitMirrorsDirectory(RelayConfig config) =>
+      p.join(config.cache.directory, '.git-mirrors');
 
   /// Opens the cache and binds the server.
   ///
@@ -92,7 +119,51 @@ class PubRelayServer {
     await blobStore.open();
     await _checkFingerprints(config, blobStore);
 
-    final stats = RelayStats(config.upstreams.keys);
+    final stats = RelayStats(
+      config.upstreams.keys,
+      gitViewIds: config.gitViews.keys,
+      gitSourceIds: config.gitSources.keys,
+    );
+
+    // Git sources need the git executable; fail at startup, not on the
+    // first request, when it is missing.
+    GitRunner? gitRunner;
+    MirrorManager? mirrors;
+    GitHttpHandler? gitHandler;
+    final auth = ClientAuthenticator(config.security);
+    final views = <String, GitPackageView>{};
+    if (config.gitSources.isNotEmpty) {
+      final mirrorsRoot = gitMirrorsDirectory(config);
+      gitRunner = await GitRunner.detect(
+        homeDirectory: p.join(mirrorsRoot, '.home'),
+      );
+      mirrors = MirrorManager(
+        git: gitRunner,
+        root: mirrorsRoot,
+        sources: config.gitSources,
+        stats: stats.gitSources,
+      );
+      gitHandler = GitHttpHandler(
+        git: gitRunner,
+        mirrors: mirrors,
+        sources: config.gitSources.values.toList(),
+        stats: stats.gitSources,
+        authorize: (request, source) =>
+            _authorizeGit(auth, request, source, stats),
+      );
+      for (final view in config.gitViews.values) {
+        views[view.id] = GitPackageView(
+          config: view,
+          source: config.gitSources[view.sourceId]!,
+          mirrors: mirrors,
+          git: gitRunner,
+          store: blobStore,
+          stats: stats.upstream(view.id),
+          viewStats: stats.gitViews[view.id]!,
+        );
+      }
+    }
+
     final upstreams = <String, _Upstream>{};
     for (final upstream in config.upstreams.values) {
       final upstreamStats = stats.upstream(upstream.id);
@@ -120,8 +191,12 @@ class PubRelayServer {
       blobStore,
       server,
       upstreams,
-      ClientAuthenticator(config.security),
+      auth,
       Redactor(config.secrets),
+      views,
+      gitHandler,
+      gitRunner,
+      mirrors,
     );
     server.listen(
       relay._handle,
@@ -139,9 +214,19 @@ class PubRelayServer {
     RelayConfig config,
     BlobStore store,
   ) async {
-    for (final upstream in config.upstreams.values) {
+    // Identity of every cache namespace: an upstream's URL, a git source's
+    // base URL, and for a git view the URL of the git source it reads.
+    final identities = <({String id, String url})>[
+      for (final u in config.upstreams.values)
+        (id: u.id, url: u.baseUrl.toString()),
+      for (final s in config.gitSources.values)
+        (id: s.id, url: 'git:${s.baseUrl}'),
+      for (final v in config.gitViews.values)
+        (id: v.id, url: 'git-view:${config.gitSources[v.sourceId]!.baseUrl}'),
+    ];
+    for (final upstream in identities) {
       final key = fingerprintKey(upstream.id);
-      final url = upstream.baseUrl.toString();
+      final url = upstream.url;
       final existing = await store.readAll(key);
       if (existing != null) {
         Object? recorded;
@@ -199,6 +284,12 @@ class PubRelayServer {
     for (final upstream in _upstreams.values) {
       upstream.client.close(force: force);
     }
+    // Git requests may still run git (e.g. recording served commits after
+    // the response); let them finish so no process outlives the relay.
+    await _git?.idle().timeout(
+      const Duration(seconds: 30),
+      onTimeout: () => <void>[],
+    );
     if (!_done.isCompleted) _done.complete();
   }
 
@@ -273,9 +364,16 @@ class PubRelayServer {
       return '';
     }
 
+    final path = request.uri.path;
+    // Git requests carry bodies (upload-pack negotiation): the git handler
+    // reads them itself, with its own limit.
+    final git = _git;
+    if (git != null && path.startsWith(gitPathPrefix)) {
+      return git.handle(request);
+    }
+
     if (!await _consumeBody(request)) return '';
 
-    final path = request.uri.path;
     if (path.startsWith('/-/')) return _handleAdmin(request, path);
 
     final route = config.routes.firstWhere(
@@ -286,7 +384,6 @@ class PubRelayServer {
       await _notFound(request);
       return '';
     }
-    final upstream = _upstreams[route.upstreamId]!;
 
     // Decoded segments after the route prefix. Prefixes contain no
     // characters that need encoding, so the prefix's segment count can be
@@ -343,6 +440,27 @@ class PubRelayServer {
       );
       return '';
     }
+
+    // Which source serves this package on this route: a git view that owns
+    // the name, else the route's hosted upstream.
+    final package = switch (pubRequest) {
+      PackageListingRequest(:final package) ||
+      VersionInfoRequest(:final package) ||
+      AdvisoriesRequest(:final package) ||
+      ArchiveRequest(:final package) => package,
+      UnsupportedPubRequest() ||
+      InvalidPubRequest() => throw StateError('handled above'),
+    };
+    final sourceId = config.sourceFor(route, package);
+    if (sourceId == null) {
+      await _notFound(request, 'package "$package" not found');
+      return '';
+    }
+    final view = _views[sourceId];
+    if (view != null) {
+      return _serveGitView(request, view, route, pubRequest);
+    }
+    final upstream = _upstreams[sourceId]!;
 
     upstream.stats.requests++;
 
@@ -597,10 +715,207 @@ class PubRelayServer {
       extraHeaders: {'x-pub-relay-cache': _label(result.outcome)},
     );
     _countServed(
-      upstream,
+      upstream.stats,
       sent,
       fromCache: result.outcome != CacheOutcome.miss,
     );
+  }
+
+  // ------------------------------------------------------------- git views
+
+  /// Serves a Pub API request from a git view.
+  Future<String> _serveGitView(
+    HttpRequest request,
+    GitPackageView view,
+    RouteConfig route,
+    PubRequest pubRequest,
+  ) async {
+    view.stats.requests++;
+    final passthrough = view.source.auth.mode == UpstreamAuthMode.passthrough;
+    String? forwardedAuthorization;
+    if (passthrough) {
+      forwardedAuthorization = request.headers.value(
+        HttpHeaders.authorizationHeader,
+      );
+    } else if (!await _enforce(
+      request,
+      _auth.authorizeUpstream(request, view.config.id),
+    )) {
+      return '';
+    }
+    final routeBase = routeBaseUrl(
+      publicBaseUrl(request, config.server, port),
+      route.prefix,
+    );
+    try {
+      switch (pubRequest) {
+        case PackageListingRequest(:final package):
+          final json = await view.listing(
+            package,
+            clientAuthorization: forwardedAuthorization,
+          );
+          if (json == null) {
+            await _notFound(request, 'package "$package" not found');
+            return '';
+          }
+          await _sendViewJson(
+            request,
+            view,
+            PackageListing.parse(
+              package,
+              json,
+              gitViewListingBase,
+            ).rewritten(routeBase),
+          );
+        case VersionInfoRequest(:final package, :final version):
+          var json = await view.listing(
+            package,
+            clientAuthorization: forwardedAuthorization,
+          );
+          var entry = json == null
+              ? null
+              : PackageListing.parse(
+                  package,
+                  json,
+                  gitViewListingBase,
+                ).rewrittenVersion(version, routeBase);
+          if (entry == null) {
+            // Possibly tagged after the last scan.
+            json = await view.listing(
+              package,
+              clientAuthorization: forwardedAuthorization,
+              forceRefresh: true,
+            );
+            entry = json == null
+                ? null
+                : PackageListing.parse(
+                    package,
+                    json,
+                    gitViewListingBase,
+                  ).rewrittenVersion(version, routeBase);
+          }
+          if (entry == null) {
+            await _notFound(
+              request,
+              'version $version of package "$package" not found',
+            );
+            return '';
+          }
+          await _sendViewJson(request, view, entry);
+        case AdvisoriesRequest(:final package):
+          await _notFound(request, 'no advisories for package "$package"');
+        case ArchiveRequest(:final package, :final version):
+          final archive = await view.archive(
+            package,
+            version,
+            clientAuthorization: forwardedAuthorization,
+          );
+          return await _sendArchive(
+            request,
+            archive,
+            view.stats,
+            private: passthrough,
+          );
+        case UnsupportedPubRequest() || InvalidPubRequest():
+          throw StateError('handled before');
+      }
+      return '';
+    } on ArchiveNotFound catch (e) {
+      await _notFound(
+        request,
+        'version ${e.version} of package "${e.package}" not found',
+      );
+      return '';
+    } on GitAccessDenied {
+      if (passthrough) {
+        stats.rejectedRequests++;
+        await writeError(
+          request,
+          HttpStatus.forbidden,
+          'InsufficientPermissions',
+          'repository access was denied with your token',
+        );
+      } else {
+        _log.severe(
+          'Git source "${view.source.id}" rejected the relay credentials',
+        );
+        await writeError(
+          request,
+          HttpStatus.badGateway,
+          'UpstreamAuthenticationFailed',
+          'the git host rejected pub_relay\'s credentials',
+        );
+      }
+      return '';
+    } on GitCommandException catch (e) {
+      _log.warning(
+        'Git view "${view.config.id}": ${redactor.redact(e.message)}',
+      );
+      await writeError(
+        request,
+        e.failure == GitFailure.timeout
+            ? HttpStatus.gatewayTimeout
+            : HttpStatus.badGateway,
+        'UpstreamError',
+        'the git host is unavailable',
+      );
+      return 'ERROR';
+    } on GitViewException catch (e) {
+      await writeError(
+        request,
+        HttpStatus.badGateway,
+        'UpstreamError',
+        e.message,
+      );
+      return 'ERROR';
+    }
+  }
+
+  Future<void> _sendViewJson(
+    HttpRequest request,
+    GitPackageView view,
+    Map<String, Object?> body,
+  ) async {
+    // Small documents: the body itself is the validator.
+    final etagSeed = sha256
+        .convert(utf8.encode(jsonEncode(body)))
+        .toString()
+        .substring(0, 32);
+    final sent = await writeJson(request, body, etagSeed: etagSeed);
+    _countServed(view.stats, sent, fromCache: true);
+  }
+
+  /// Relay authentication for git requests. A refusal answers 401 with a
+  /// Basic challenge, so git asks its credential helper and retries.
+  static Future<bool> _authorizeGit(
+    ClientAuthenticator auth,
+    HttpRequest request,
+    GitSourceConfig source,
+    RelayStats stats,
+  ) async {
+    final result = auth.authorizeUpstream(request, source.id);
+    switch (result) {
+      case ClientAuthorized():
+        return true;
+      case ClientUnauthenticated(:final message):
+        stats.rejectedRequests++;
+        request.response
+          ..statusCode = HttpStatus.unauthorized
+          ..headers.set(
+            HttpHeaders.wwwAuthenticateHeader,
+            'Basic realm="pub_relay"',
+          )
+          ..write('$message\n');
+        await request.response.close();
+        return false;
+      case ClientForbidden(:final message):
+        stats.rejectedRequests++;
+        request.response
+          ..statusCode = HttpStatus.forbidden
+          ..write('$message\n');
+        await request.response.close();
+        return false;
+    }
   }
 
   Future<String> _serveArchive(
@@ -653,24 +968,33 @@ class PubRelayServer {
         return ref;
       },
     );
+    return _sendArchive(
+      request,
+      archive,
+      upstream.stats,
+      private: upstream.isPassthrough,
+    );
+  }
 
+  /// Streams a cached [archive] (with ETag, HEAD and 304 support) and counts
+  /// the bytes in [upstreamStats]. [private] marks archives that needed a
+  /// per-client authorization, which shared HTTP caches must not reuse.
+  Future<String> _sendArchive(
+    HttpRequest request,
+    CachedArchive archive,
+    UpstreamStats upstreamStats, {
+    required bool private,
+  }) async {
     final response = request.response;
     final etag = '"${archive.sha256}"';
     response.headers
       ..contentType = archiveContentType
       ..set(
         HttpHeaders.cacheControlHeader,
-        'public, max-age=31536000, immutable',
+        '${private ? 'private' : 'public'}, max-age=31536000, immutable',
       )
       ..set(HttpHeaders.etagHeader, etag)
       ..set('x-pub-relay-cache', archive.fromCache ? 'HIT' : 'MISS');
-    if (upstream.isPassthrough) {
-      // Shared caches must not serve an authorized archive to others.
-      response.headers.set(
-        HttpHeaders.cacheControlHeader,
-        'private, max-age=31536000, immutable',
-      );
-    }
     if (request.headers.value(HttpHeaders.ifNoneMatchHeader)?.contains(etag) ??
         false) {
       response
@@ -706,13 +1030,17 @@ class PubRelayServer {
         // Expected: the content length was not reached.
       }
     }
-    _countServed(upstream, sent, fromCache: archive.fromCache);
+    _countServed(upstreamStats, sent, fromCache: archive.fromCache);
     return archive.fromCache ? 'HIT' : 'MISS';
   }
 
-  void _countServed(_Upstream upstream, int bytes, {required bool fromCache}) {
-    upstream.stats.bytesServed += bytes;
-    if (fromCache) upstream.stats.bytesServedFromCache += bytes;
+  void _countServed(
+    UpstreamStats upstreamStats,
+    int bytes, {
+    required bool fromCache,
+  }) {
+    upstreamStats.bytesServed += bytes;
+    if (fromCache) upstreamStats.bytesServedFromCache += bytes;
   }
 
   static String _label(CacheOutcome outcome) => switch (outcome) {
@@ -862,7 +1190,13 @@ class PubRelayServer {
             'uptime_seconds': DateTime.now()
                 .difference(stats.startedAt)
                 .inSeconds,
-            'routes': {for (final r in config.routes) r.prefix: r.upstreamId},
+            'routes': {
+              for (final r in config.routes)
+                r.prefix: r.upstreamIds.length == 1
+                    ? r.upstreamIds.single
+                    : r.upstreamIds,
+            },
+            if (gitRunner case final git?) 'git': git.version,
           },
           status: writable ? HttpStatus.ok : HttpStatus.serviceUnavailable,
           cacheControl: 'no-store',
@@ -875,8 +1209,14 @@ class PubRelayServer {
             totalCacheSizeBytes: store.totalSize,
             cacheEntries: store.blobCount,
             cacheSizeBytes: _upstreamCacheSizes(),
+            mirrorSizeBytes: {
+              if (_mirrors case final mirrors?)
+                for (final id in config.gitSources.keys) id: mirrors.sizeOf(id),
+            },
           ),
         }, cacheControl: 'no-store');
+      case '/-/client-config':
+        return _clientConfig(request);
       case '/-/metrics':
         if (!await _enforce(request, _auth.authorizeStats(request))) return '';
         final body = utf8.encode(
@@ -900,6 +1240,44 @@ class PubRelayServer {
       default:
         await _notFound(request);
     }
+    return '';
+  }
+
+  /// `/-/client-config`: what a client (CI job) needs to use this relay,
+  /// filtered by the presented token's scopes. `pub_relay setup-client`
+  /// turns it into `dart pub token add` and git `insteadOf` settings.
+  Future<String> _clientConfig(HttpRequest request) async {
+    final auth = _auth.authorizeAny(request);
+    if (!await _enforce(request, auth)) return '';
+    final token = (auth as ClientAuthorized).token;
+    bool allowed(String id) => token == null || token.allows(id);
+    final base = publicBaseUrl(request, config.server, port);
+    await writeJson(request, {
+      'version': pubRelayVersion,
+      'relay_url': base.toString(),
+      'hosted': [
+        for (final route in config.routes.reversed)
+          if (route.upstreamIds.any(allowed))
+            {
+              'prefix': route.prefix,
+              'url': routeBaseUrl(base, route.prefix).toString(),
+              'upstreams': route.upstreamIds.where(allowed).toList(),
+            },
+      ],
+      'git': [
+        for (final source in config.gitSources.values)
+          if (allowed(source.id))
+            {
+              'source': source.id,
+              'base_url': source.baseUrl.toString(),
+              'relay_url': base
+                  .resolve('git/${source.baseUrl.authority}/')
+                  .toString(),
+              'repositories': source.repositories,
+              'auth': source.auth.mode.name,
+            },
+      ],
+    }, cacheControl: 'no-store');
     return '';
   }
 

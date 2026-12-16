@@ -123,8 +123,8 @@ final RegExp _prefixSegmentPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]*$');
 
 /// First path segments a route prefix may not use, because the default route
 /// serves the Pub API under them (`/api/...`, `/packages/...`) or the relay
-/// reserves them (`/-/health`).
-const Set<String> _reservedPrefixSegments = {'api', 'packages', '-'};
+/// reserves them (`/-/health`, `/git/...` for git repositories).
+const Set<String> _reservedPrefixSegments = {'api', 'packages', '-', 'git'};
 
 class _ConfigParser {
   final Map<String, String> environment;
@@ -157,6 +157,7 @@ class _ConfigParser {
       'upstreams',
       'default_upstream',
       'routes',
+      'git',
     });
 
     final securityMap = _optionalMap(root, 'security', '');
@@ -173,7 +174,17 @@ class _ConfigParser {
       _optionalMap(root, 'logging', ''),
       overrides,
     );
+    // Git sources first: git views (in `upstreams:`) refer to them.
+    _parseGitSources(_optionalMap(root, 'git', ''), cache.defaults);
     final upstreams = _parseUpstreams(root['upstreams'], cache.defaults);
+    for (final id in _gitSources.keys) {
+      if (upstreams.containsKey(id) || _gitViews.containsKey(id)) {
+        problems.add(
+          'git.sources: id "$id" is also an upstream id (ids are shared '
+          'with upstreams, since token scopes name them)',
+        );
+      }
+    }
     final defaultUpstream = _parseDefaultUpstream(root, upstreams);
     final routes = _parseRoutes(root['routes'], upstreams, defaultUpstream);
     final security = _parseSecurity(
@@ -189,7 +200,358 @@ class _ConfigParser {
       security: security,
       logLevel: logLevel,
       upstreams: upstreams,
+      gitViews: Map.unmodifiable(_gitViews),
+      gitSources: Map.unmodifiable(_gitSources),
       routes: routes,
+    );
+  }
+
+  /// Git sources, by id (filled by [_parseGitSources]).
+  final Map<String, GitSourceConfig> _gitSources = {};
+
+  /// Git views, by id (filled by [_parseUpstreams] for `git:` entries).
+  final Map<String, GitViewConfig> _gitViews = {};
+
+  /// Every id that routes, `default_upstream` and token scopes may name.
+  Set<String> _routableIds(Map<String, UpstreamConfig> upstreams) => {
+    ...upstreams.keys,
+    ..._gitViews.keys,
+  };
+
+  // ------------------------------------------------------------------- git
+
+  static final RegExp _repositoryPatternSegment = RegExp(
+    r'^(\*\*|\*|[A-Za-z0-9._-]+)$',
+  );
+
+  void _parseGitSources(Map<Object?, Object?> git, CachePolicy cacheDefaults) {
+    _checkKeys(git, 'git', const {'sources'});
+    final node = git['sources'];
+    if (node == null) return;
+    if (node is! List) {
+      problems.add('git.sources: must be a list');
+      return;
+    }
+    for (var i = 0; i < node.length; i++) {
+      final path = 'git.sources[$i]';
+      final map = _map(node[i], path);
+      if (map == null) continue;
+      _checkKeys(map, path, const {
+        'id',
+        'url',
+        'allow_http',
+        'repositories',
+        'auth',
+        'branch_ttl',
+        'tag_ttl',
+        'tag_policy',
+        'stale_if_error',
+        'max_concurrent_fetches',
+        'command_timeout',
+      });
+      final id = _string(map, 'id', path);
+      if (id == null) {
+        problems.add('$path.id: is required');
+      } else if (!_idPattern.hasMatch(id)) {
+        problems.add(
+          '$path.id: "$id" must be lowercase letters, digits, "-" or "_"',
+        );
+      }
+      final urlText = _string(map, 'url', path);
+      Uri? url;
+      if (urlText == null) {
+        problems.add('$path.url: is required');
+      } else {
+        url = _httpUrl(urlText, '$path.url');
+      }
+      if (url != null) {
+        if (url.userInfo.isNotEmpty || url.hasQuery || url.hasFragment) {
+          problems.add(
+            '$path.url: must be a plain base URL (no credentials, query or '
+            'fragment)',
+          );
+        }
+        if (url.scheme == 'http' && !_bool(map, 'allow_http', path, false)) {
+          problems.add(
+            '$path.url: plain http is refused; set allow_http: true to accept '
+            'it',
+          );
+        }
+        url = _withTrailingSlash(url);
+      }
+
+      final repositories = <String>[];
+      final reposNode = map['repositories'];
+      if (reposNode is! List || reposNode.isEmpty) {
+        problems.add(
+          '$path.repositories: must list at least one repository pattern '
+          '(e.g. acme/*, acme/tools)',
+        );
+      } else {
+        for (final entry in reposNode) {
+          final pattern = '$entry'.trim();
+          final segments = pattern.split('/');
+          if (pattern.isEmpty ||
+              !segments.every(_repositoryPatternSegment.hasMatch) ||
+              segments.any((s) => s == '.' || s == '..')) {
+            problems.add(
+              '$path.repositories: invalid pattern "$entry" (segments of '
+              'letters, digits, ".", "_", "-", or * / **)',
+            );
+          } else {
+            repositories.add(pattern);
+          }
+        }
+      }
+
+      final authMap = _optionalMap(map, 'auth', path);
+      final username = _string(authMap, 'username', '$path.auth');
+      final auth = _parseUpstreamAuth({...authMap}..remove('username'), path);
+      final policyName = _string(map, 'tag_policy', path) ?? 'follow';
+      final tagPolicy = TagPolicy.values
+          .where((p) => p.name == policyName)
+          .firstOrNull;
+      if (tagPolicy == null) {
+        problems.add(
+          '$path.tag_policy: unknown policy "$policyName" (use follow or pin)',
+        );
+      }
+      final d = GitSourceConfig(id: '', baseUrl: Uri(), repositories: const []);
+      if (id == null || url == null || auth == null || tagPolicy == null) {
+        continue;
+      }
+      if (_gitSources.containsKey(id)) {
+        problems.add('$path.id: duplicate git source id "$id"');
+        continue;
+      }
+      _gitSources[id] = GitSourceConfig(
+        id: id,
+        baseUrl: url,
+        repositories: List.unmodifiable(repositories),
+        auth: UpstreamAuth(
+          mode: auth.mode,
+          token: auth.token,
+          authCacheTtl: auth.authCacheTtl,
+          username: username ?? d.auth.username,
+        ),
+        branchTtl: _duration(map, 'branch_ttl', path, d.branchTtl),
+        tagTtl: _duration(map, 'tag_ttl', path, d.tagTtl),
+        tagPolicy: tagPolicy,
+        staleIfError: _duration(map, 'stale_if_error', path, d.staleIfError),
+        maxConcurrentFetches: _int(
+          map,
+          'max_concurrent_fetches',
+          path,
+          d.maxConcurrentFetches,
+          min: 1,
+          max: 64,
+        ),
+        commandTimeout: _duration(
+          map,
+          'command_timeout',
+          path,
+          d.commandTimeout,
+        ),
+      );
+    }
+  }
+
+  static final RegExp _packagePathPattern = RegExp(
+    r'^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$',
+  );
+  static final RegExp _branchPattern = RegExp(r'^[A-Za-z0-9._/-]+$');
+
+  /// Parses an `upstreams:` entry with a `git:` key: a hosted view of git
+  /// repositories.
+  GitViewConfig? _parseGitView(
+    Map<Object?, Object?> map,
+    String path,
+    CachePolicy cacheDefaults,
+  ) {
+    _checkKeys(map, path, const {'id', 'git'});
+    final id = _string(map, 'id', path);
+    if (id == null) {
+      problems.add('$path.id: is required');
+    } else if (!_idPattern.hasMatch(id)) {
+      problems.add(
+        '$path.id: "$id" must be lowercase letters, digits, "-" or "_"',
+      );
+    }
+    final gitPath = '$path.git';
+    final git = _optionalMap(map, 'git', path);
+    _checkKeys(git, gitPath, const {
+      'source',
+      'tag_pattern',
+      'packages',
+      'convention',
+      'snapshot_branches',
+      'snapshot_retention',
+      'metadata_ttl',
+      'max_archive_size',
+    });
+    final sourceId = _string(git, 'source', gitPath);
+    GitSourceConfig? source;
+    if (sourceId == null) {
+      problems.add('$gitPath.source: is required (a git.sources id)');
+    } else {
+      source = _gitSources[sourceId];
+      if (source == null) {
+        problems.add('$gitPath.source: no git source has id "$sourceId"');
+      }
+    }
+
+    String? tagPatternAt(Map<Object?, Object?> m, String p) {
+      final pattern = _string(m, 'tag_pattern', p);
+      if (pattern != null && '{{version}}'.allMatches(pattern).length != 1) {
+        problems.add('$p.tag_pattern: must contain {{version}} exactly once');
+        return null;
+      }
+      return pattern;
+    }
+
+    List<String>? branchesAt(Map<Object?, Object?> m, String p) {
+      final node = m['snapshot_branches'];
+      if (node == null) return null;
+      if (node is! List) {
+        problems.add('$p.snapshot_branches: must be a list of branch names');
+        return null;
+      }
+      final branches = <String>[];
+      for (final b in node) {
+        final name = '$b';
+        if (!_branchPattern.hasMatch(name) || name.contains('..')) {
+          problems.add('$p.snapshot_branches: invalid branch "$b"');
+        } else {
+          branches.add(name);
+        }
+      }
+      return branches;
+    }
+
+    void checkRepository(String repository, String p) {
+      if (!_packagePathPattern.hasMatch(repository) ||
+          repository.split('/').any((s) => s == '.' || s == '..')) {
+        problems.add('$p: invalid repository "$repository"');
+      } else if (source != null && !source.allows(repository)) {
+        problems.add(
+          '$p: repository "$repository" is not allowed by git source '
+          '"${source.id}" (add it to its repositories)',
+        );
+      }
+    }
+
+    final packages = <String, GitPackageSpec>{};
+    final packagesNode = git['packages'];
+    if (packagesNode != null) {
+      if (packagesNode is! Map) {
+        problems.add(
+          '$gitPath.packages: must map package names to repositories',
+        );
+      } else {
+        for (final entry in packagesNode.entries) {
+          final name = '${entry.key}';
+          final p = '$gitPath.packages.$name';
+          if (!RegExp(r'^[a-z_][a-z0-9_]*$').hasMatch(name)) {
+            problems.add('$p: invalid package name "$name"');
+            continue;
+          }
+          final value = entry.value;
+          if (value is String) {
+            checkRepository(value, p);
+            packages[name] = GitPackageSpec(repository: value);
+            continue;
+          }
+          final m = _map(value, p);
+          if (m == null) continue;
+          _checkKeys(m, p, const {
+            'repository',
+            'path',
+            'tag_pattern',
+            'snapshot_branches',
+          });
+          final repository = _string(m, 'repository', p);
+          if (repository == null) {
+            problems.add('$p.repository: is required');
+            continue;
+          }
+          checkRepository(repository, '$p.repository');
+          final dir = _string(m, 'path', p) ?? '';
+          final normalized = dir.replaceAll(RegExp(r'^/+|/+$'), '');
+          if (normalized.isNotEmpty &&
+              (!_packagePathPattern.hasMatch(normalized) ||
+                  normalized.split('/').any((s) => s == '.' || s == '..'))) {
+            problems.add('$p.path: invalid path "$dir"');
+          }
+          packages[name] = GitPackageSpec(
+            repository: repository,
+            path: normalized,
+            tagPattern: tagPatternAt(m, p),
+            snapshotBranches: branchesAt(m, p),
+          );
+        }
+      }
+    }
+
+    GitConvention? convention;
+    final conventionMap = git['convention'] == null
+        ? null
+        : _map(git['convention'], '$gitPath.convention');
+    if (conventionMap != null) {
+      final p = '$gitPath.convention';
+      _checkKeys(conventionMap, p, const {'repository', 'names'});
+      final template = _string(conventionMap, 'repository', p);
+      final namesNode = conventionMap['names'];
+      if (template == null || !template.contains('{{package}}')) {
+        problems.add('$p.repository: must be a template with {{package}}');
+      } else {
+        checkRepository(
+          template.replaceAll('{{package}}', 'example'),
+          '$p.repository',
+        );
+      }
+      if (namesNode is! List || namesNode.isEmpty) {
+        problems.add(
+          '$p.names: must list the package name patterns that may use the '
+          'convention (e.g. acme_*); it decides which names this view owns',
+        );
+      }
+      if (template != null && namesNode is List && namesNode.isNotEmpty) {
+        convention = GitConvention(
+          repositoryTemplate: template,
+          names: List.unmodifiable(namesNode.map((n) => '$n')),
+        );
+      }
+    }
+    if (packages.isEmpty && convention == null) {
+      problems.add('$gitPath: needs packages, a convention, or both');
+    }
+
+    const d = GitViewConfig(id: '', sourceId: '');
+    // Validate every setting before bailing out, so all problems are
+    // reported in one pass.
+    final tagPattern = tagPatternAt(git, gitPath);
+    final snapshotBranches = branchesAt(git, gitPath);
+    if (id == null || source == null) return null;
+    return GitViewConfig(
+      id: id,
+      sourceId: source.id,
+      tagPattern: tagPattern ?? d.tagPattern,
+      packages: Map.unmodifiable(packages),
+      convention: convention,
+      snapshotBranches: snapshotBranches ?? d.snapshotBranches,
+      snapshotRetention: _duration(
+        git,
+        'snapshot_retention',
+        gitPath,
+        d.snapshotRetention,
+      ),
+      metadataTtl: _duration(git, 'metadata_ttl', gitPath, d.metadataTtl),
+      maxArchiveBytes: _size(
+        git,
+        'max_archive_size',
+        gitPath,
+        cacheDefaults.maxArchiveBytes,
+      ),
     );
   }
 
@@ -315,9 +677,20 @@ class _ConfigParser {
       final path = 'upstreams[$i]';
       final map = _map(node[i], path);
       if (map == null) continue;
+      if (map.containsKey('git')) {
+        final view = _parseGitView(map, path, cacheDefaults);
+        if (view == null) continue;
+        if (upstreams.containsKey(view.id) || _gitViews.containsKey(view.id)) {
+          problems.add('$path.id: duplicate upstream id "${view.id}"');
+          continue;
+        }
+        _gitViews[view.id] = view;
+        continue;
+      }
       final upstream = _parseUpstream(map, path, cacheDefaults);
       if (upstream == null) continue;
-      if (upstreams.containsKey(upstream.id)) {
+      if (upstreams.containsKey(upstream.id) ||
+          _gitViews.containsKey(upstream.id)) {
         problems.add('$path.id: duplicate upstream id "${upstream.id}"');
         continue;
       }
@@ -506,7 +879,7 @@ class _ConfigParser {
   ) {
     final named = _string(root, 'default_upstream', '');
     if (named != null) {
-      if (!upstreams.containsKey(named)) {
+      if (!_routableIds(upstreams).contains(named)) {
         problems.add('default_upstream: no upstream has id "$named"');
         return null;
       }
@@ -515,7 +888,7 @@ class _ConfigParser {
     if (upstreams.containsKey(defaultPubDevUpstreamId)) {
       return defaultPubDevUpstreamId;
     }
-    return upstreams.keys.firstOrNull;
+    return upstreams.keys.firstOrNull ?? _gitViews.keys.firstOrNull;
   }
 
   List<RouteConfig> _parseRoutes(
@@ -524,16 +897,17 @@ class _ConfigParser {
     String? defaultUpstream,
   ) {
     final routes = <String, RouteConfig>{};
+    final ids = _routableIds(upstreams);
     if (defaultUpstream != null) {
-      routes['/'] = RouteConfig(prefix: '/', upstreamId: defaultUpstream);
+      routes['/'] = RouteConfig(prefix: '/', upstreamIds: [defaultUpstream]);
     }
     if (node == null) {
       // No explicit routes: every non-default upstream is served at /<id>/.
-      for (final id in upstreams.keys) {
+      for (final id in ids) {
         if (id == defaultUpstream) continue;
         final prefix = '/$id/';
         if (_validPrefix(prefix, 'upstreams.$id (implicit route $prefix)')) {
-          routes[prefix] = RouteConfig(prefix: prefix, upstreamId: id);
+          routes[prefix] = RouteConfig(prefix: prefix, upstreamIds: [id]);
         }
       }
       return routes.values.toList();
@@ -546,20 +920,15 @@ class _ConfigParser {
       final path = 'routes[$i]';
       final map = _map(node[i], path);
       if (map == null) continue;
-      _checkKeys(map, path, const {'prefix', 'upstream'});
-      final upstream = _string(map, 'upstream', path);
+      _checkKeys(map, path, const {'prefix', 'upstream', 'upstreams'});
       var prefix = _string(map, 'prefix', path);
-      if (upstream == null) problems.add('$path.upstream: is required');
       if (prefix == null) problems.add('$path.prefix: is required');
-      if (upstream == null || prefix == null) continue;
-      if (!upstreams.containsKey(upstream)) {
-        problems.add('$path.upstream: no upstream has id "$upstream"');
-        continue;
-      }
+      final targets = _routeTargets(map, path, ids);
+      if (targets == null || prefix == null) continue;
       prefix = _normalizePrefix(prefix);
       if (prefix == '/') {
         // An explicit "/" route overrides the default upstream's route.
-        routes['/'] = RouteConfig(prefix: '/', upstreamId: upstream);
+        routes['/'] = RouteConfig(prefix: '/', upstreamIds: targets);
         continue;
       }
       if (!_validPrefix(prefix, '$path.prefix')) continue;
@@ -567,9 +936,55 @@ class _ConfigParser {
         problems.add('$path.prefix: duplicate route prefix "$prefix"');
         continue;
       }
-      routes[prefix] = RouteConfig(prefix: prefix, upstreamId: upstream);
+      routes[prefix] = RouteConfig(prefix: prefix, upstreamIds: targets);
     }
     return routes.values.toList();
+  }
+
+  /// The ids a route serves: `upstream: id` or `upstreams: [ids]`. With
+  /// several, all but the last must be git views (only those can decline a
+  /// package name and pass it on), and each id may appear once.
+  List<String>? _routeTargets(
+    Map<Object?, Object?> map,
+    String path,
+    Set<String> ids,
+  ) {
+    final single = _string(map, 'upstream', path);
+    final listNode = map['upstreams'];
+    if ((single == null) == (listNode == null)) {
+      problems.add('$path: needs exactly one of upstream or upstreams');
+      return null;
+    }
+    final List<String> targets;
+    if (single != null) {
+      targets = [single];
+    } else if (listNode is! List || listNode.isEmpty) {
+      problems.add('$path.upstreams: must be a non-empty list of ids');
+      return null;
+    } else {
+      targets = [for (final id in listNode) '$id'];
+    }
+    var ok = true;
+    for (final id in targets) {
+      if (!ids.contains(id)) {
+        problems.add('$path: no upstream has id "$id"');
+        ok = false;
+      }
+    }
+    if (targets.toSet().length != targets.length) {
+      problems.add('$path.upstreams: lists an id twice');
+      ok = false;
+    }
+    for (final id in targets.take(targets.length - 1)) {
+      if (ids.contains(id) && !_gitViews.containsKey(id)) {
+        problems.add(
+          '$path.upstreams: "$id" must come last: only git views may precede '
+          'other upstreams (a hosted upstream answers for every package name)',
+        );
+        ok = false;
+      }
+    }
+    return ok ? List.unmodifiable(targets) : null;
   }
 
   SecurityConfig _parseSecurity(
@@ -625,9 +1040,15 @@ class _ConfigParser {
               problems.add('$path.upstreams: must be a list of upstream ids');
             } else {
               scope = {};
+              final scopable = {
+                ..._routableIds(upstreams),
+                ..._gitSources.keys,
+              };
               for (final id in scopeNode) {
-                if (!upstreams.containsKey(id)) {
-                  problems.add('$path.upstreams: no upstream has id "$id"');
+                if (!scopable.contains(id)) {
+                  problems.add(
+                    '$path.upstreams: no upstream or git source has id "$id"',
+                  );
                 } else {
                   scope.add(id as String);
                 }

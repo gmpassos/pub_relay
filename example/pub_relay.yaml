@@ -82,6 +82,41 @@ upstreams:
       mode: passthrough
       auth_cache_ttl: 60s
 
+  # Git repositories served as hosted packages (OnePub-style, backed by
+  # GitHub): tags become versions, main becomes prerelease snapshots.
+  - id: acme-packages
+    git:
+      source: github-acme
+      tag_pattern: "v{{version}}"
+      packages:
+        acme_core: acme/acme_core
+        acme_ui:
+          repository: acme/flutter-monorepo
+          path: packages/acme_ui
+          tag_pattern: "acme_ui-v{{version}}"
+      convention:                 # one package per repository, named acme_*
+        repository: "acme/{{package}}"
+        names: ["acme_*"]
+      snapshot_branches: [main]
+      metadata_ttl: 1m
+
+# Git hosts whose repositories the relay mirrors. Clients send git
+# dependencies through /git/github.com/... with git's insteadOf (see
+# `pub_relay setup-client`); git views above read from them too.
+# Requires the git executable (2.31+) on the relay host.
+git:
+  sources:
+    - id: github-acme
+      url: https://github.com/
+      repositories: [acme/*]      # allowlist (org/*, org/repo, group/**)
+      auth:
+        mode: token
+        token_env: GITHUB_TOKEN   # PAT or GitHub App installation token
+        username: x-access-token
+      branch_ttl: 1m
+      tag_ttl: 1d
+      tag_policy: follow          # follow | pin
+
 # Path prefixes for the upstreams. Without this section, every upstream
 # other than the default is served at /<id>/. A hosted dependency then uses
 # the relay URL plus the prefix:
@@ -91,8 +126,12 @@ upstreams:
 #       hosted: https://pub-relay.example.com/onepub/
 #       version: ^2.0.1
 routes:
+  # Merged: names owned by acme-packages (listed, or acme_*) come from git;
+  # everything else from pub.dev. So `acme_core: ^1.0.0` needs no hosted:.
   - prefix: /
-    upstream: pub-dev
+    upstreams: [acme-packages, pub-dev]
+  - prefix: /acme/
+    upstream: acme-packages
   - prefix: /onepub/
     upstream: onepub
   - prefix: /internal/
