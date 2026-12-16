@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -245,6 +246,135 @@ upstreams:
     expect(serveCode, 0);
     expect(serveOut, contains('pub_relay $pubRelayVersion'));
     expect(serveOut, contains('export PUB_HOSTED_URL='));
+  });
+
+  group('setup-client', () {
+    const token = 'ci-token-0123456789abcdef';
+    late PubRelayServer server;
+
+    setUp(() async {
+      final config = writeConfig('''
+git:
+  sources:
+    - id: hub
+      url: https://github.com/
+      repositories: [acme/*, tools/cli]
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+auth:
+  tokens:
+    - name: ci
+      token_env: RELAY_CI_TOKEN
+''');
+      final stop = Completer<void>();
+      final started = Completer<PubRelayServer>();
+      final serving = run(
+        [
+          '-c',
+          config.path,
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '0',
+          '--cache-dir',
+          p.join(dir.path, 'cache'),
+        ],
+        environment: {'RELAY_CI_TOKEN': token},
+        onServerStarted: started.complete,
+        stopSignal: stop.future,
+      );
+      server = await started.future;
+      addTearDown(() async {
+        stop.complete();
+        await serving;
+      });
+    });
+
+    test('--dry-run prints the pub and git settings', () async {
+      final url = server.localUrl.toString();
+      final (code, out, err) = await run(
+        ['setup-client', '--url', url, '--dry-run'],
+        environment: {tokenEnvVar: token},
+      );
+      expect(code, 0, reason: err);
+      final relayGit = '${url}git/github.com/';
+      expect(out, contains('dart pub token add $url --env-var $tokenEnvVar'));
+      expect(
+        out,
+        contains('url.${relayGit}acme/.insteadOf https://github.com/acme/'),
+      );
+      expect(
+        out,
+        contains('url.${relayGit}acme/.insteadOf git@github.com:acme/'),
+      );
+      expect(
+        out,
+        contains(
+          'url.${relayGit}tools/cli.insteadOf https://github.com/tools/cli',
+        ),
+      );
+      expect(out, contains('credential.$url.helper'));
+      expect(out, contains('password=\${$tokenEnvVar}'));
+      expect(out, isNot(contains(token)), reason: 'the token is never stored');
+      expect(out, contains('export PUB_HOSTED_URL='));
+    });
+
+    test('applies git settings (isolated git config)', () async {
+      if (Process.runSync('git', ['--version']).exitCode != 0) return;
+      final gitConfig = File(p.join(dir.path, 'gitconfig'))..createSync();
+      final env = {
+        tokenEnvVar: token,
+        'GIT_CONFIG_GLOBAL': gitConfig.path,
+        'GIT_CONFIG_NOSYSTEM': '1',
+      };
+      final url = server.localUrl.toString();
+      final (code, _, err) = await run([
+        'setup-client',
+        '--url',
+        url,
+        '--no-pub',
+      ], environment: env);
+      expect(code, 0, reason: err);
+      // Running it twice does not duplicate entries.
+      await run(['setup-client', '--url', url, '--no-pub'], environment: env);
+      final values = Process.runSync('git', [
+        'config',
+        '--file',
+        gitConfig.path,
+        '--get-all',
+        'url.${url}git/github.com/acme/.insteadOf',
+      ]);
+      expect('${values.stdout}'.trim().split('\n'), [
+        'https://github.com/acme/',
+        'git@github.com:acme/',
+      ]);
+      expect(gitConfig.readAsStringSync(), isNot(contains(token)));
+
+      // git resolves the relay credential from the environment.
+      final fill = await Process.start('git', [
+        'credential',
+        'fill',
+      ], environment: env);
+      fill.stdin.write('protocol=http\nhost=${server.localUrl.authority}\n\n');
+      await fill.stdin.close();
+      final output = await utf8.decodeStream(fill.stdout);
+      await fill.exitCode;
+      expect(output, contains('password=$token'));
+    });
+
+    test('without a token: hosted URL only, nothing stored', () async {
+      final (code, out, _) = await run([
+        'setup-client',
+        '--url',
+        server.localUrl.toString(),
+        '--dry-run',
+      ]);
+      // auth is required, so client-config refuses without a token.
+      expect(code, ExitCodes.failure);
+      expect(out, isEmpty);
+    });
   });
 
   test('health fails when nothing is listening', () async {

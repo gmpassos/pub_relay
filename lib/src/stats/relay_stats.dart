@@ -138,6 +138,91 @@ class UpstreamStats {
   };
 }
 
+/// Counters for one git source (repositories relayed over git smart-HTTP).
+class GitSourceStats {
+  final String sourceId;
+
+  /// Git HTTP requests routed to this source (`info/refs`, `upload-pack`).
+  int requests = 0;
+
+  /// Ref advertisements served from a mirror within the branch TTL.
+  int refHits = 0;
+
+  /// Advertisements after an `ls-remote` that showed no upstream change.
+  int refRevalidations = 0;
+
+  /// Advertisements after a fetch of upstream changes.
+  int refRefreshes = 0;
+
+  /// Mirrors created (first request for a repository).
+  int mirrorsCreated = 0;
+
+  /// Mirrors served stale because the upstream failed (`stale_if_error`).
+  int staleServed = 0;
+
+  int lsRemotes = 0;
+  int fetches = 0;
+
+  /// Failed upstream git commands (network, timeouts).
+  int upstreamErrors = 0;
+
+  /// Upstream git command durations.
+  final LatencyHistogram upstreamLatency = LatencyHistogram();
+
+  /// Pack data sent to clients.
+  int bytesServed = 0;
+
+  /// Object data added to mirrors by fetches.
+  int bytesDownloaded = 0;
+
+  /// Upstream tags seen moved or deleted.
+  int tagChanges = 0;
+
+  GitSourceStats(this.sourceId);
+
+  /// Pack bytes clients received beyond what was downloaded upstream.
+  int get bandwidthSaved =>
+      bytesServed > bytesDownloaded ? bytesServed - bytesDownloaded : 0;
+
+  Map<String, Object?> toJson({int? mirrorSizeBytes}) => {
+    'requests': requests,
+    'ref_hits': refHits,
+    'ref_revalidations': refRevalidations,
+    'ref_refreshes': refRefreshes,
+    'mirrors_created': mirrorsCreated,
+    'stale_served': staleServed,
+    'ls_remotes': lsRemotes,
+    'fetches': fetches,
+    'upstream_errors': upstreamErrors,
+    'upstream_latency': upstreamLatency.toJson(),
+    'bytes_served': bytesServed,
+    'bytes_downloaded_from_upstream': bytesDownloaded,
+    'bandwidth_saved_bytes': bandwidthSaved,
+    'tag_changes': tagChanges,
+    'mirror_size_bytes': ?mirrorSizeBytes,
+  };
+}
+
+/// Extra counters for a git view (hosted packages built from git).
+class GitViewStats {
+  /// Tags of already-listed versions seen moved or deleted (the versions
+  /// stay frozen and get retracted).
+  int tagChanges = 0;
+
+  /// Tags or snapshots skipped (pubspec name/version mismatch, invalid
+  /// version, path dependencies).
+  int skippedVersions = 0;
+
+  /// Archives built from git trees.
+  int archivesBuilt = 0;
+
+  Map<String, Object?> toJson() => {
+    'tag_changes': tagChanges,
+    'skipped_versions': skippedVersions,
+    'archives_built': archivesBuilt,
+  };
+}
+
 /// All counters of a relay.
 class RelayStats {
   final DateTime startedAt;
@@ -154,11 +239,27 @@ class RelayStats {
   /// Requests refused for authentication, authorization or network policy.
   int rejectedRequests = 0;
 
+  /// Per hosted upstream and per git view (both serve the Pub API).
   final Map<String, UpstreamStats> upstreams;
 
-  RelayStats(Iterable<String> upstreamIds, {DateTime? startedAt})
-    : startedAt = startedAt ?? DateTime.now(),
-      upstreams = {for (final id in upstreamIds) id: UpstreamStats(id)};
+  /// Extra counters of git views, by view id (also present in [upstreams]).
+  final Map<String, GitViewStats> gitViews;
+
+  /// Per git source.
+  final Map<String, GitSourceStats> gitSources;
+
+  RelayStats(
+    Iterable<String> upstreamIds, {
+    Iterable<String> gitViewIds = const [],
+    Iterable<String> gitSourceIds = const [],
+    DateTime? startedAt,
+  }) : startedAt = startedAt ?? DateTime.now(),
+       upstreams = {
+         for (final id in [...upstreamIds, ...gitViewIds])
+           id: UpstreamStats(id),
+       },
+       gitViews = {for (final id in gitViewIds) id: GitViewStats()},
+       gitSources = {for (final id in gitSourceIds) id: GitSourceStats(id)};
 
   UpstreamStats upstream(String id) => upstreams[id]!;
 
@@ -172,6 +273,7 @@ class RelayStats {
     required int totalCacheSizeBytes,
     required int cacheEntries,
     Map<String, int> cacheSizeBytes = const {},
+    Map<String, int> mirrorSizeBytes = const {},
     DateTime? now,
   }) {
     final hits = total((s) => s.hits);
@@ -213,10 +315,18 @@ class RelayStats {
       'cache_entries': cacheEntries,
       'upstreams': {
         for (final entry in upstreams.entries)
-          entry.key: entry.value.toJson(
-            cacheSizeBytes: cacheSizeBytes[entry.key],
-          ),
+          entry.key: {
+            ...entry.value.toJson(cacheSizeBytes: cacheSizeBytes[entry.key]),
+            if (gitViews[entry.key] case final view?) 'git': view.toJson(),
+          },
       },
+      if (gitSources.isNotEmpty)
+        'git_sources': {
+          for (final entry in gitSources.entries)
+            entry.key: entry.value.toJson(
+              mirrorSizeBytes: mirrorSizeBytes[entry.key],
+            ),
+        },
     };
   }
 }

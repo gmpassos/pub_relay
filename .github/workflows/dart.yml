@@ -101,6 +101,7 @@ jobs:
           mkdir -p example/secrets
           echo "public-only-token-0123456789" > example/secrets/public_only.token
           ONEPUB_TOKEN=dummy \
+          GITHUB_TOKEN=dummy \
           PUB_RELAY_CI_TOKEN=ci-token-0123456789abcdef \
           PUB_RELAY_ADMIN_TOKEN=admin-token-0123456789abcdef \
             ./pub_relay check-config -c example/pub_relay.yaml

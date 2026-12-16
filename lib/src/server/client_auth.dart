@@ -43,15 +43,31 @@ class ClientAuthenticator {
           (sha256.convert(utf8.encode(token.token.value)).bytes, token),
       ];
 
-  /// The bearer token in [request]'s `Authorization` header, if any.
+  /// The token in [request]'s `Authorization` header, if any: a `Bearer`
+  /// token (dart pub, `http.extraHeader`), or the password of `Basic`
+  /// credentials (git credential helpers; the user name is ignored).
   static String? bearerToken(HttpRequest request) {
     final header = request.headers.value(HttpHeaders.authorizationHeader);
     if (header == null) return null;
-    final match = RegExp(
+    final bearer = RegExp(
       r'^Bearer\s+(\S+)\s*$',
       caseSensitive: false,
     ).firstMatch(header);
-    return match?.group(1);
+    if (bearer != null) return bearer.group(1);
+    final basic = RegExp(
+      r'^Basic\s+([A-Za-z0-9+/=]+)\s*$',
+      caseSensitive: false,
+    ).firstMatch(header);
+    if (basic == null) return null;
+    try {
+      final decoded = utf8.decode(base64.decode(basic.group(1)!));
+      final colon = decoded.indexOf(':');
+      if (colon < 0) return null;
+      final password = decoded.substring(colon + 1);
+      return password.isEmpty ? null : password;
+    } on FormatException {
+      return null;
+    }
   }
 
   /// The configured token matching [presented], or `null`.
@@ -89,6 +105,21 @@ class ClientAuthenticator {
       );
     }
     return ClientAuthorized(token);
+  }
+
+  /// May [request] use the relay at all (for endpoints not tied to one
+  /// upstream, like `/-/client-config`)? With a valid token the result
+  /// carries it, so callers can apply its scopes.
+  ClientAuthResult authorizeAny(HttpRequest request) {
+    final presented = bearerToken(request);
+    final token = presented == null ? null : _find(presented);
+    if (token != null) return ClientAuthorized(token);
+    if (!_security.authRequired) return const ClientAuthorized(null);
+    return ClientUnauthenticated(
+      presented == null
+          ? 'pub_relay requires a token'
+          : 'pub_relay rejected the token',
+    );
   }
 
   /// May [request] read statistics?

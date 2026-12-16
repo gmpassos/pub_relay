@@ -75,7 +75,8 @@ Future<int> runCli(
         ..addCommand(_ServeCommand(context))
         ..addCommand(_CheckConfigCommand(context))
         ..addCommand(_StatsCommand(context))
-        ..addCommand(_HealthCommand(context));
+        ..addCommand(_HealthCommand(context))
+        ..addCommand(_SetupClientCommand(context));
 
   // `pub_relay` alone, or with only options, means `pub_relay serve`.
   var effectiveArgs = args;
@@ -287,18 +288,45 @@ void _describeConfig(
     0,
     (w, r) => r.prefix.length > w ? r.prefix.length : w,
   );
+  String authOf(UpstreamAuth auth) => switch (auth.mode) {
+    UpstreamAuthMode.none => 'anonymous',
+    UpstreamAuthMode.token => 'token from ${auth.token!.source}',
+    UpstreamAuthMode.passthrough => 'client token passthrough',
+  };
   for (final route in config.routes.reversed) {
-    final upstream = config.upstreams[route.upstreamId]!;
-    final auth = switch (upstream.auth.mode) {
-      UpstreamAuthMode.none => 'anonymous',
-      UpstreamAuthMode.token => 'token from ${upstream.auth.token!.source}',
-      UpstreamAuthMode.passthrough => 'client token passthrough',
-    };
-    out.writeln(
-      '    ${route.prefix.padRight(width)}  → ${upstream.id}  '
-      '${upstream.baseUrl}  ($auth, metadata TTL '
-      '${formatDuration(upstream.cache.metadataTtl)})',
-    );
+    var first = true;
+    for (final id in route.upstreamIds) {
+      final lead = first ? route.prefix.padRight(width) : ' ' * width;
+      first = false;
+      final upstream = config.upstreams[id];
+      final view = config.gitViews[id];
+      if (upstream != null) {
+        out.writeln(
+          '    $lead  → ${upstream.id}  ${upstream.baseUrl}  '
+          '(${authOf(upstream.auth)}, metadata TTL '
+          '${formatDuration(upstream.cache.metadataTtl)})',
+        );
+      } else if (view != null) {
+        final owned = [
+          ...view.packages.keys,
+          ...?view.convention?.names,
+        ].join(', ');
+        out.writeln(
+          '    $lead  → ${view.id}  git packages from "${view.sourceId}" '
+          '(owns: $owned)',
+        );
+      }
+    }
+  }
+  if (config.gitSources.isNotEmpty) {
+    out.writeln('  Git sources (served at /git/<host>/<repository>):');
+    for (final source in config.gitSources.values) {
+      out.writeln(
+        '    ${source.id}  ${source.baseUrl}  ${source.repositories.join(', ')}  '
+        '(${authOf(source.auth)}, branch TTL ${formatDuration(source.branchTtl)}, '
+        'tags: ${source.tagPolicy.name})',
+      );
+    }
   }
 }
 
@@ -628,6 +656,252 @@ void _printStats(Map<String, Object?> json, StringSink out) {
         '${s['upstream_errors']}, avg latency '
         '${(s['upstream_latency'] as Map)['average_ms']}ms',
       );
+  }
+}
+
+/// The literal leading segments of a repository pattern, as an insteadOf
+/// prefix: `acme/*` → `acme/`, `acme/tools` → `acme/tools`, `*` → ``.
+String insteadOfPrefix(String pattern) {
+  final literal = <String>[];
+  for (final segment in pattern.split('/')) {
+    if (segment == '*' || segment == '**') {
+      return literal.isEmpty ? '' : '${literal.join('/')}/';
+    }
+    literal.add(segment);
+  }
+  return literal.join('/');
+}
+
+/// A command `setup-client` runs (or prints with `--dry-run`).
+class _ClientSetupStep {
+  final String executable;
+  final List<String> args;
+
+  /// Whether a failure only warrants a warning (e.g. unsetting a key that
+  /// does not exist).
+  final bool optional;
+
+  _ClientSetupStep(this.executable, this.args, {this.optional = false});
+
+  String get display => [
+    executable,
+    ...args.map((a) => RegExp(r'^[\w./:@=-]+$').hasMatch(a) ? a : "'$a'"),
+  ].join(' ');
+}
+
+class _SetupClientCommand extends Command<int> {
+  final _CliContext context;
+
+  _SetupClientCommand(this.context) {
+    _addClientOptions(argParser);
+    argParser
+      ..addOption(
+        'token-env',
+        help:
+            'Environment variable holding the relay token. Its *name* is '
+            'stored (in pub\'s token store and git\'s credential helper), so '
+            'the token itself is never written to disk; the variable must be '
+            'set wherever dart pub or git run.',
+        defaultsTo: tokenEnvVar,
+        valueHelp: 'name',
+      )
+      ..addFlag(
+        'dry-run',
+        negatable: false,
+        help: 'Print the commands instead of running them.',
+      )
+      ..addFlag(
+        'git',
+        defaultsTo: true,
+        help: 'Configure git (insteadOf rewrites and credentials).',
+      )
+      ..addFlag(
+        'pub',
+        defaultsTo: true,
+        help: 'Configure dart pub tokens for the relay\'s hosted URLs.',
+      );
+  }
+
+  @override
+  String get name => 'setup-client';
+
+  @override
+  String get description =>
+      'Configure this machine (e.g. a CI runner) to use a relay: dart pub '
+      'tokens for its hosted URLs, and global git settings that send the '
+      'relayed GitHub/GitLab repositories through it. Prints '
+      'PUB_HOSTED_URL to export.';
+
+  @override
+  Future<int> run() async {
+    final results = argResults!;
+    final base = _relayUrl(results, context);
+    final timeout = parseDuration(results['timeout']);
+    if (base == null) return ExitCodes.usage;
+    if (timeout == null) {
+      context.err.writeln('--timeout: invalid duration');
+      return ExitCodes.usage;
+    }
+    final tokenVariable = results['token-env'] as String;
+    if (!RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(tokenVariable)) {
+      context.err.writeln(
+        '--token-env: "$tokenVariable" is not a variable name',
+      );
+      return ExitCodes.usage;
+    }
+    final token = context.environment[tokenVariable];
+    final hasToken = token != null && token.isNotEmpty;
+
+    final int status;
+    final String body;
+    try {
+      (status, body) = await _get(
+        base.resolve('-/client-config'),
+        timeout,
+        token: hasToken ? token : null,
+      );
+    } on Exception catch (e) {
+      context.err.writeln('Cannot reach pub_relay at $base: $e');
+      return ExitCodes.unavailable;
+    }
+    if (status != 200) {
+      context.err.writeln(
+        'pub_relay answered HTTP $status: ${_errorMessage(body)}'
+        '${hasToken ? '' : ' (is \$$tokenVariable set?)'}',
+      );
+      return ExitCodes.failure;
+    }
+    final json = jsonDecode(body) as Map<String, Object?>;
+    final steps = <_ClientSetupStep>[];
+
+    if (results['pub'] == true && hasToken) {
+      for (final hosted
+          in (json['hosted'] as List).cast<Map<String, Object?>>()) {
+        steps.add(
+          _ClientSetupStep('dart', [
+            'pub',
+            'token',
+            'add',
+            hosted['url'] as String,
+            '--env-var',
+            tokenVariable,
+          ]),
+        );
+      }
+    }
+
+    if (results['git'] == true) {
+      final relayRoot = json['relay_url'] as String;
+      for (final git in (json['git'] as List).cast<Map<String, Object?>>()) {
+        final relayGit = git['relay_url'] as String;
+        final upstream = git['base_url'] as String;
+        final host = Uri.parse(upstream).host;
+        final prefixes = {
+          for (final pattern in (git['repositories'] as List).cast<String>())
+            insteadOfPrefix(pattern),
+        };
+        for (final prefix in prefixes) {
+          final key = 'url.$relayGit$prefix.insteadOf';
+          steps
+            ..add(
+              _ClientSetupStep('git', [
+                'config',
+                '--global',
+                '--unset-all',
+                key,
+              ], optional: true),
+            )
+            ..add(
+              _ClientSetupStep('git', [
+                'config',
+                '--global',
+                '--add',
+                key,
+                '$upstream$prefix',
+              ]),
+            )
+            ..add(
+              // ssh-style urls (git@github.com:acme/x.git) too.
+              _ClientSetupStep('git', [
+                'config',
+                '--global',
+                '--add',
+                key,
+                'git@$host:$prefix',
+              ]),
+            );
+        }
+      }
+      if (hasToken && (json['git'] as List).isNotEmpty) {
+        // The helper reads the token from the environment when git needs
+        // it; other helpers (keychains) are disabled for the relay URL so a
+        // stale stored credential is never sent instead.
+        final helperKey = 'credential.$relayRoot.helper';
+        steps
+          ..add(
+            _ClientSetupStep('git', [
+              'config',
+              '--global',
+              '--replace-all',
+              helperKey,
+              '',
+            ]),
+          )
+          ..add(
+            _ClientSetupStep('git', [
+              'config',
+              '--global',
+              '--add',
+              helperKey,
+              '!f() { test "\$1" = get && echo username=pub-relay && '
+                  'echo "password=\${$tokenVariable}"; }; f',
+            ]),
+          );
+      }
+    }
+
+    final dryRun = results['dry-run'] == true;
+    var failures = 0;
+    for (final step in steps) {
+      if (dryRun) {
+        context.out.writeln(step.display);
+        continue;
+      }
+      final ProcessResult result;
+      try {
+        result = await Process.run(
+          step.executable,
+          step.args,
+          environment: context.environment,
+          runInShell: Platform.isWindows,
+        );
+      } on ProcessException catch (e) {
+        context.err.writeln('Cannot run ${step.executable}: ${e.message}');
+        failures++;
+        continue;
+      }
+      if (result.exitCode != 0 && !step.optional) {
+        failures++;
+        context.err.writeln(
+          'Failed: ${step.display}\n  ${'${result.stderr}'.trim()}',
+        );
+      }
+    }
+    final hostedUrl = (json['relay_url'] as String).replaceFirst(
+      RegExp(r'/$'),
+      '',
+    );
+    context.out
+      ..writeln(dryRun ? '' : 'pub_relay client setup done.')
+      ..writeln('Use it for hosted packages with:')
+      ..writeln('  export PUB_HOSTED_URL=$hostedUrl');
+    if (!hasToken) {
+      context.out.writeln(
+        'No token in \$$tokenVariable: tokens and git credentials were not '
+        'configured.',
+      );
+    }
+    return failures == 0 ? ExitCodes.ok : ExitCodes.failure;
   }
 }
 

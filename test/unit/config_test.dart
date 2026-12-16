@@ -67,11 +67,18 @@ upstreams:
         file,
         environment: {
           'ONEPUB_TOKEN': 'onepub-secret',
+          'GITHUB_TOKEN': 'github-secret',
           'PUB_RELAY_CI_TOKEN': 'ci-token-0123456789',
           'PUB_RELAY_ADMIN_TOKEN': 'admin-token-0123456789',
         },
       );
       expect(config.upstreams.keys, ['pub-dev', 'onepub', 'internal']);
+      expect(config.gitViews.keys, ['acme-packages']);
+      expect(
+        config.gitSources['github-acme']!.auth.token!.value,
+        'github-secret',
+      );
+      expect(config.gitViews['acme-packages']!.owns('acme_ui'), isTrue);
       expect(config.upstreams['onepub']!.auth.mode, UpstreamAuthMode.token);
       expect(config.upstreams['onepub']!.auth.token!.value, 'onepub-secret');
       expect(
@@ -92,8 +99,10 @@ upstreams:
       expect(config.routes.map((r) => r.prefix), [
         '/internal/',
         '/onepub/',
+        '/acme/',
         '/',
       ]);
+      expect(config.routes.last.upstreamIds, ['acme-packages', 'pub-dev']);
       expect(config.security.tokens, hasLength(3));
       expect(
         config.security.tokens[1].token.value,

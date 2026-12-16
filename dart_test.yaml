@@ -4,6 +4,9 @@ tags:
   version:
   # Tests that start a real relay and mock upstream servers on localhost.
   integration:
+  # Needs the `git` executable (git sources and git-backed packages); the
+  # tests skip themselves when git is missing.
+  git:
   # Runs a real `dart pub get` through the relay (needs the `dart` executable
   # on PATH; slower, so it has its own tag).
   dart-client:
