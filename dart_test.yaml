@@ -1,0 +1,14 @@
+# Custom test tags.
+tags:
+  # Asserts pubRelayVersion matches pubspec.yaml (test/unit/version_test.dart).
+  version:
+  # Tests that start a real relay and mock upstream servers on localhost.
+  integration:
+  # Runs a real `dart pub get` through the relay (needs the `dart` executable
+  # on PATH; slower, so it has its own tag).
+  dart-client:
+    timeout: 4x
+  # Talks to the real pub.dev. Skipped unless explicitly selected with
+  # `dart test -t network`.
+  network:
+    skip: 'Needs internet access; run with `dart test -t network --run-skipped`.'
