@@ -207,6 +207,31 @@ upstreams:
   });
 
   group('validation', () {
+    test('server.host must be an address or a host name', () {
+      for (final host in ['0.0.0.0', '127.0.0.1', '::', '::1', 'relay.lan']) {
+        expect(
+          parseRelayConfig('server:\n  host: "$host"\n').server.host,
+          host,
+        );
+      }
+      for (final host in ['127.0.0.1:9000', 'http://x', 'a b', '-x']) {
+        expect(problemsOf('server:\n  host: "$host"\n'), [
+          contains('server.host: "$host" is not an IP address or host name'),
+        ], reason: host);
+      }
+      expect(
+        () => parseRelayConfig(
+          '',
+          overrides: const ConfigOverrides(host: '127.0.0.1:9000'),
+        ),
+        throwsA(
+          isA<ConfigException>().having((e) => e.problems, 'problems', [
+            startsWith('--host:'),
+          ]),
+        ),
+      );
+    });
+
     test('reports every problem with its path', () {
       final problems = problemsOf('''
 server:

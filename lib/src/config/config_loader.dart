@@ -584,6 +584,12 @@ class _ConfigParser {
       'max_url_length',
     });
     final host = o.host ?? _string(map, 'host', path) ?? '0.0.0.0';
+    if (!_isListenHost(host)) {
+      problems.add(
+        '${o.host != null ? '--host' : '$path.host'}: "$host" is not an IP '
+        'address or host name (set the port with port: or --port)',
+      );
+    }
     final port = o.port ?? _int(map, 'port', path, 8080, min: 0, max: 65535);
     if (o.port != null && (o.port! < 0 || o.port! > 65535)) {
       problems.add('--port: must be between 0 and 65535');
@@ -1352,6 +1358,18 @@ class _ConfigParser {
     if (value is num || value is bool) return '$value';
     problems.add('${_key(parent, key)}: must be a string');
     return null;
+  }
+
+  /// Whether [host] can be listened on: an IPv4 or IPv6 address, or a host
+  /// name. Refused early because a value like `127.0.0.1:9000` (a port
+  /// typed into the host) would otherwise fail only when the server binds,
+  /// and cannot even be shown as a URL in the banner.
+  static bool _isListenHost(String host) {
+    if (InternetAddress.tryParse(host) != null) return true;
+    return RegExp(
+      r'^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+      r'(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$',
+    ).hasMatch(host);
   }
 
   /// Like [_string], for a key that is present and needs a value: an empty
