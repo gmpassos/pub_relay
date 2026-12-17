@@ -33,6 +33,8 @@ void main() {
     Map<String, String> environment = const {},
     InstallationDetector? detectInstall,
     LatestVersionLookup? latestVersion,
+    UpdateProcesses? updateProcesses,
+    bool systemServiceDefined = false,
   }) async {
     final out = StringBuffer();
     final err = StringBuffer();
@@ -44,6 +46,16 @@ void main() {
       serviceManager: ({required bool verbose}) => manager,
       detectInstall: detectInstall ?? () => null,
       latestVersion: latestVersion ?? (_, _) async => null,
+      updateProcesses:
+          updateProcesses ??
+          UpdateProcesses(
+            runInherited: (argv) async =>
+                fail('unexpected process: ${argv.join(' ')}'),
+            versionOf: (_) async => null,
+            isElevated: () async => false,
+            hasTerminal: () => false,
+          ),
+      systemServiceDefined: () => systemServiceDefined,
     );
     return (code, '$out', '$err');
   }
@@ -186,6 +198,46 @@ routes:
       expect(err, contains('--preserve-env=MISSING_VAR'));
     });
 
+    test('--env refuses a value with a line break', () async {
+      final (code, _, err) = await run(
+        ['service', 'install', '--env', 'PEM', '--dry-run'],
+        environment: {'PEM': 'line1\nline2'},
+      );
+      expect(code, ExitCodes.config);
+      expect(err, contains('contains a line break'));
+      expect(err, isNot(contains('line1')));
+    });
+
+    test('a system service installed with sudo is pointed out', () async {
+      var (code, out, err) = await run([
+        'service',
+        'status',
+      ], systemServiceDefined: true);
+      expect(code, 0);
+      expect(out, contains('installed machine-wide (system scope)'));
+      (code, out, _) = await run([
+        'service',
+        'info',
+      ], systemServiceDefined: true);
+      expect(out, contains('run with sudo'));
+      (code, _, err) = await run([
+        'service',
+        'stop',
+      ], systemServiceDefined: true);
+      expect(code, ExitCodes.failure);
+      expect(err, contains('run this command with sudo'));
+      // A user service would run beside it, on the same port.
+      (code, _, err) = await run([
+        'service',
+        'install',
+        '--wait',
+        '0s',
+      ], systemServiceDefined: true);
+      expect(code, ExitCodes.failure);
+      expect(err, contains('already installed'));
+      expect(driver.calls, isEmpty);
+    });
+
     test('a second install needs --force', () async {
       final args = ['service', 'install', '--wait', '0s'];
       expect((await run(args)).$1, 0);
@@ -292,6 +344,132 @@ routes:
       expect(code, 0);
       expect(out, contains('--port 9300'));
       expect(driver.calls, isEmpty);
+    });
+
+    test('install --force replaces a running service', () async {
+      await install(['--port', '9300']);
+      driver.calls.clear();
+      final (code, _, err) = await run([
+        'service',
+        'install',
+        '--force',
+        '--port',
+        '9301',
+        '--wait',
+        '0s',
+      ]);
+      expect(code, 0, reason: err);
+      // Removed first: starting a running service would not apply it.
+      expect(driver.calls, ['uninstall relay', 'install relay', 'start relay']);
+      expect(
+        driver.installed['pub_relay:relay']!.arguments,
+        containsAllInOrder(['--port', '9301']),
+      );
+    });
+
+    test('install --force can move the service to system scope', () async {
+      await install();
+      final (code, _, err) = await run([
+        'service',
+        'install',
+        '--force',
+        '--system',
+        '--data-dir',
+        p.join(dir.path, 'system'),
+        '--wait',
+        '0s',
+      ]);
+      expect(code, 0, reason: err);
+      expect(driver.installed.values.single.scope, svc.ServiceScope.system);
+    });
+
+    test('reconfigure merges over the recorded options', () async {
+      await install(['--port', '9300', '--log-level', 'warning']);
+      final (code, _, err) = await run([
+        'service',
+        'reconfigure',
+        '--host',
+        '127.0.0.1',
+      ]);
+      expect(code, 0, reason: err);
+      final arguments = driver.installed['pub_relay:relay']!.arguments;
+      expect(arguments, containsAllInOrder(['--host', '127.0.0.1']));
+      expect(arguments, containsAllInOrder(['--port', '9300']));
+      expect(arguments, containsAllInOrder(['--log-level', 'warning']));
+    });
+
+    test('reconfigure keeps a system service\'s scope and home', () async {
+      final data = p.join(dir.path, 'system');
+      await install(['--system', '--data-dir', data, '--port', '9300']);
+      final (code, _, err) = await run([
+        'service',
+        'reconfigure',
+        '--port',
+        '9400',
+      ]);
+      expect(code, 0, reason: err);
+      final descriptor = driver.installed['pub_relay:relay']!;
+      expect(descriptor.scope, svc.ServiceScope.system);
+      expect(descriptor.environment['PUB_RELAY_HOME'], data);
+      expect(descriptor.arguments, containsAllInOrder(['--port', '9400']));
+    });
+
+    test('reconfigure and reinstall refuse to change the scope', () async {
+      await install();
+      var (code, _, err) = await run(['service', 'reconfigure', '--system']);
+      expect(code, ExitCodes.config);
+      expect(err, contains('install --force --system'));
+      (code, _, err) = await run(['service', 'reinstall', '--system']);
+      expect(code, ExitCodes.config);
+      expect(err, contains('installed in user scope'));
+      (code, _, err) = await run([
+        'service',
+        'reinstall',
+        '--system',
+        '--port',
+        '9500',
+      ]);
+      expect(code, ExitCodes.config);
+    });
+
+    test('reinstall --system or --env keeps the recorded options', () async {
+      final data = p.join(dir.path, 'system');
+      await install(['--system', '--data-dir', data, '--port', '9300']);
+      var (code, _, err) = await run(['service', 'reinstall', '--system']);
+      expect(code, 0, reason: err);
+      expect(
+        driver.installed['pub_relay:relay']!.arguments,
+        containsAllInOrder(['--port', '9300']),
+      );
+
+      String out;
+      (code, out, err) = await run(
+        ['service', 'reinstall', '--env', 'NEW_TOKEN'],
+        environment: {'NEW_TOKEN': 'n3w'},
+      );
+      expect(code, 0, reason: err);
+      expect(
+        out,
+        contains('Stored NEW_TOKEN in ${p.join(data, 'pub_relay.env')}'),
+      );
+      expect(
+        File(p.join(data, 'pub_relay.env')).readAsStringSync(),
+        'NEW_TOKEN=n3w\n',
+      );
+      final descriptor = driver.installed['pub_relay:relay']!;
+      expect(descriptor.arguments, containsAllInOrder(['--port', '9300']));
+      expect(descriptor.scope, svc.ServiceScope.system);
+    });
+
+    test('reinstall --env --dry-run stores nothing', () async {
+      await install();
+      final (code, out, _) = await run(
+        ['service', 'reinstall', '--env', 'NEW_TOKEN', '--dry-run'],
+        environment: {'NEW_TOKEN': 'n3w'},
+      );
+      expect(code, 0);
+      expect(out, contains('would store NEW_TOKEN'));
+      expect(File(envFile()).existsSync(), isFalse);
     });
 
     test('reinstall of a service that is not installed fails', () async {
@@ -418,6 +596,28 @@ routes:
     expect(File('$log.1').lengthSync(), 10 * 1024 * 1024 + 1);
   });
 
+  test('serve --log-file records a configuration that fails', () async {
+    final log = p.join(dir.path, 'logs', 'relay.log');
+    Directory(home).createSync(recursive: true);
+    File(envFile()).writeAsStringSync('not an assignment\n');
+    final config = writeTokenConfig();
+    final out = StringBuffer();
+    final err = StringBuffer();
+    final code = await runCli(
+      ['serve', '--config', config.path, '--log-file', log],
+      out: out,
+      err: err,
+      environment: {'PUB_RELAY_HOME': home},
+    );
+    expect(code, ExitCodes.config);
+    final content = File(log).readAsStringSync();
+    // Where launchd discards stderr, the log file is all there is.
+    expect(content, contains('ignored malformed line(s) 1'));
+    expect(content, contains('ONEPUB_TOKEN'));
+    expect(content, contains('did not start: invalid configuration'));
+    expect('$err', isNot(contains('ONEPUB_TOKEN')));
+  });
+
   group('update', () {
     Installation installation({
       PackageSource source = const HostedSource('https://pub.dev'),
@@ -513,6 +713,159 @@ routes:
         expect(File(log).readAsStringSync(), contains('Refreshed the "relay"'));
       },
     );
+
+    group('runs the installer, then refreshes the service', () {
+      /// The commands run, joined by spaces.
+      late List<String> ran;
+
+      /// The exit code of each command run, by its first matching word.
+      late Map<String, int> exitCodes;
+
+      setUp(() {
+        ran = [];
+        exitCodes = {};
+        // The snapshot `directLauncher` finds in the activated package.
+        File(p.join(dir.path, 'bin', 'pub_relay.dart-3.14.0.snapshot'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('');
+      });
+
+      UpdateProcesses processes({
+        bool elevated = false,
+        bool terminal = false,
+        String? reportedVersion = '9.9.9',
+      }) => UpdateProcesses(
+        runInherited: (argv) async {
+          final line = argv.join(' ');
+          ran.add(line);
+          for (final MapEntry(:key, :value) in exitCodes.entries) {
+            if (line.contains(key)) return value;
+          }
+          return 0;
+        },
+        versionOf: (_) async => reportedVersion,
+        isElevated: () async => elevated,
+        hasTerminal: () => terminal,
+      );
+
+      Future<(int, String, String)> update(
+        UpdateProcesses processes, [
+        List<String> extra = const [],
+      ]) => run(
+        ['update', '--yes', ...extra],
+        detectInstall: installation,
+        latestVersion: (_, _) async => '9.9.9',
+        updateProcesses: processes,
+      );
+
+      test('a user service is refreshed by the new binary', () async {
+        await run(['service', 'install', '--wait', '0s']);
+        final (code, out, err) = await update(processes());
+        expect(code, 0, reason: err);
+        expect(ran, hasLength(2));
+        expect(ran[0], endsWith('pub global activate pub_relay'));
+        expect(
+          ran[1],
+          endsWith(
+            'update --refresh-services --log ${p.join(home, 'update.log')}',
+          ),
+        );
+        expect(out, contains('Now:       pub_relay 9.9.9'));
+      });
+
+      test('reports a version other than the one asked for', () async {
+        final (code, out, _) = await update(
+          processes(reportedVersion: '9.9.8'),
+        );
+        expect(code, 0);
+        expect(out, contains('expected pub_relay 9.9.9'));
+      });
+
+      test('a failed installer changes nothing more', () async {
+        await run(['service', 'install', '--wait', '0s']);
+        exitCodes['activate'] = 3;
+        final (code, _, err) = await update(processes());
+        expect(code, ExitCodes.failure);
+        expect(err, contains('failed (exit 3)'));
+        expect(ran, hasLength(1));
+      });
+
+      test('a failed refresh leaves a warning', () async {
+        await run(['service', 'install', '--wait', '0s']);
+        exitCodes['--refresh-services'] = 1;
+        final (code, out, err) = await update(processes());
+        expect(code, ExitCodes.failure);
+        expect(err, contains('the service was not refreshed'));
+        expect(out, contains('pub_relay service reinstall'));
+      });
+
+      test('--no-service leaves the service, with a note', () async {
+        await run(['service', 'install', '--wait', '0s']);
+        final (code, out, _) = await update(processes(), ['--no-service']);
+        expect(code, 0);
+        expect(ran, hasLength(1));
+        expect(out, contains('keeps running the old version'));
+      });
+
+      group('a system service', () {
+        setUp(() async {
+          final (code, _, err) = await run([
+            'service',
+            'install',
+            '--system',
+            '--data-dir',
+            p.join(dir.path, 'system'),
+            '--wait',
+            '0s',
+          ]);
+          expect(code, 0, reason: err);
+        });
+
+        test('without a terminal, prints the admin command', () async {
+          final (code, out, _) = await update(processes());
+          expect(code, ExitCodes.failure);
+          expect(ran, hasLength(1));
+          expect(out, contains('Refresh the system service as administrator'));
+          expect(out, contains('needs administrator rights'));
+        });
+
+        test('with --no-elevate, prints the admin command', () async {
+          final (code, out, _) = await update(processes(terminal: true), [
+            '--no-elevate',
+          ]);
+          expect(code, ExitCodes.failure);
+          expect(ran, hasLength(1));
+          expect(out, contains('Refresh the system service as administrator'));
+        });
+
+        test('asks for administrator rights at a terminal', () async {
+          final (code, out, err) = await update(processes(terminal: true));
+          expect(code, 0, reason: err);
+          expect(ran, hasLength(2));
+          expect(
+            ran[1],
+            Platform.isWindows ? startsWith('powershell') : startsWith('sudo '),
+          );
+          expect(ran[1], contains('update-admin.log'));
+          expect(out, contains('needs administrator rights'));
+        });
+
+        test('runs the refresh directly when already elevated', () async {
+          final (code, _, err) = await update(processes(elevated: true));
+          expect(code, 0, reason: err);
+          expect(ran, hasLength(2));
+          expect(ran[1], isNot(startsWith('sudo')));
+          expect(ran[1], contains(p.join(home, 'update.log')));
+        });
+      });
+
+      test('a new binary that cannot be found is reported', () async {
+        Directory(p.join(dir.path, 'bin')).deleteSync(recursive: true);
+        final (code, out, _) = await update(processes());
+        expect(code, 0);
+        expect(out, contains('could not be located'));
+      });
+    });
 
     test('--refresh-services without a service fails', () async {
       final (code, out, _) = await run(['update', '--refresh-services']);

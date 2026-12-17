@@ -14,13 +14,15 @@
   - `--dry-run` prints the service definition without installing.
   - Lifecycle commands: `reinstall`, `reconfigure`, `uninstall`, `start`,
     `stop`, `restart`, `status` and `info`.
+  - `reconfigure` and `reinstall` change only the options given. They keep
+    the recorded ones and the service's scope and home.
 - **Env file:** variables in `pub_relay.env`, in the pub_relay home
   directory, are loaded at startup. A real environment variable wins over
   the file.
   - This is how a service gets the secrets named by `token_env:`.
   - `service install --env NAME` copies a variable's current value into the
-    file, which only its owner can read (mode 600). Secrets never go into
-    the service definition.
+    file, which only its owner can read: mode 600 on POSIX, and on Windows
+    no inherited access. Secrets never go into the service definition.
   - Only variable names are ever printed.
 - **`pub_relay update`:** updates pub_relay the way it was installed
   (`dart pub global activate` or `dart install`, from the same source), then

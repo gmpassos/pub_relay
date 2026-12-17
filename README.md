@@ -688,7 +688,7 @@ pub_relay service stop
 pub_relay service start
 pub_relay service restart
 pub_relay service reinstall     # onto this pub_relay, e.g. after an upgrade
-pub_relay service reconfigure --port 9090
+pub_relay service reconfigure --port 9090   # other options are kept
 pub_relay service uninstall
 ```
 
@@ -710,8 +710,10 @@ pub_relay service uninstall
   - The service definition (the plist, unit or task) carries only
     `PUB_RELAY_HOME`.
   - `--env NAME` copies the variable's current value into
-    `<home>/pub_relay.env`, which only its owner can read (mode 600). The
-    value is never passed on the command line.
+    `<home>/pub_relay.env`, which only its owner can read. On POSIX that is
+    mode 600. On Windows the inherited access rules are removed, leaving the
+    owner, SYSTEM and Administrators. The value is never passed on the
+    command line.
   - `uninstall` keeps that file and tells you where it is.
 - **Scope.**
   - By default it is installed for the current user, with your pub_relay
@@ -723,17 +725,25 @@ pub_relay service uninstall
 - **Health.** After starting, `install` waits up to 15 seconds (`--wait`)
   for `/-/health` to report `ok`. A slow start is a warning, not an error.
 - **Changing options.**
-  - `service reconfigure [options]` replaces the options and keeps the
-    service's state: a running service is restarted with them, a stopped one
-    stays stopped.
-  - `service install --force [options]` replaces the service outright.
-  - `service reinstall` without options keeps the recorded options and
-    re-points the service at the running `pub_relay` executable.
+  - `service reconfigure [options]` changes only the options you give and
+    keeps the recorded ones, along with the service's scope and home. A
+    running service is restarted with them; a stopped one stays stopped.
+  - `service reinstall [options]` does the same and also re-points the
+    service at the running `pub_relay` executable. With `--env NAME` it
+    stores the secret and keeps everything else.
+  - `service install --force [options]` removes the installed service and
+    installs a new one from the options given. This is also how a service
+    moves between user and system scope; `reconfigure` and `reinstall`
+    refuse to change the scope.
+- **A system service is managed with sudo.** It is recorded in root's
+  service registry, so run the `service` commands with `sudo` for it.
+  Without sudo they say so, rather than reporting it as not installed.
 - **Logs.**
   - On Linux they go to the journal (`journalctl --user -u
     dart_pub_relay_relay`, or without `--user` for a system service).
   - On macOS launchd keeps no output, so the service writes
-    `<home>/logs/pub_relay.log` (`serve --log-file`).
+    `<home>/logs/pub_relay.log` (`serve --log-file`). That includes a
+    configuration that keeps it from starting.
   - On Windows the Task Scheduler backend writes its own log.
   - `service info` shows where the logs are.
 - **Windows runs a private copy.** Windows locks the program a task runs,

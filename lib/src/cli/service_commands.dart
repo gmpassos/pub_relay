@@ -87,37 +87,53 @@ class _ServicePlan {
   String get envFile => envFilePath(home);
 }
 
-/// Builds the [_ServicePlan] for [args], or prints why it cannot and returns
-/// `null`.
-///
-/// The configuration is resolved and validated against the environment the
-/// service will run with: its `PUB_RELAY_HOME`, the variables already in its
-/// env file, and the `--env` captures. The shell's other variables are not
-/// visible to a service, so a `token_env` that only the shell defines fails
-/// here, at install time, rather than when the service starts.
-///
-/// The configuration file found is baked into the service command as an
-/// absolute `--config`, as is `--cache-dir`: a service runs from a working
-/// directory of the service manager's choosing.
-_ServicePlan? _planService(ArgResults args, _CliContext context) {
-  final err = context.err;
-  final scope = args['system'] as bool
-      ? svc.ServiceScope.system
-      : svc.ServiceScope.user;
+/// The `serve` options a service records, which `reconfigure` and
+/// `reinstall` merge with the ones given (see [_mergeRecordedOptions]).
+const List<String> _recordedServeOptions = [
+  'config',
+  'host',
+  'port',
+  'cache-dir',
+  'public-url',
+  'log-level',
+];
 
-  final dataDir = args['data-dir'] as String?;
-  final home = dataDir != null && dataDir.trim().isNotEmpty
-      ? p.normalize(p.absolute(dataDir.trim()))
-      : scope == svc.ServiceScope.system
-      ? _systemServiceHome(context.baseEnvironment)
-      : pubRelayHome(environment: context.baseEnvironment);
-  if (home == null) {
-    err.writeln(
-      'Cannot tell the home directory for the service; pass --data-dir.',
+/// [args]'s `serve` options over the ones [recorded] in an installed
+/// service's command (`serve --port 9000 …`): an option given now wins, one
+/// not given keeps its recorded value. So `reconfigure --port 9100` changes
+/// the port and keeps the recorded `--config`, `--host` and the rest.
+///
+/// Returns [args] unchanged when the recorded command cannot be parsed (a
+/// service recorded by another version, say).
+ArgResults _mergeRecordedOptions(ArgResults args, List<String> recorded) {
+  final parser = ArgParser();
+  _addConfigOptions(parser);
+  // Recorded, but regenerated rather than merged.
+  parser.addOption('log-file');
+  try {
+    final old = parser.parse(
+      recorded.isNotEmpty && recorded.first == 'serve'
+          ? recorded.skip(1)
+          : recorded,
     );
-    return null;
+    return parser.parse([
+      for (final name in _recordedServeOptions)
+        if ((args.wasParsed(name) ? args[name] : old[name])
+            case final String v) ...[
+          '--$name',
+          v,
+        ],
+    ]);
+  } on FormatException {
+    return args;
   }
+}
 
+/// The current values of the `--env` NAMEs in [args], read from the
+/// environment (so a secret never appears on the command line), or prints
+/// why one cannot be stored and returns `null`.
+Map<String, String>? _captureEnv(ArgResults args, _CliContext context) {
+  final err = context.err;
   final captured = <String, String>{};
   for (final name in args['env'] as List<String>) {
     if (!isValidEnvName(name)) {
@@ -137,8 +153,72 @@ _ServicePlan? _planService(ArgResults args, _CliContext context) {
       );
       return null;
     }
+    if (value.contains('\n') || value.contains('\r')) {
+      err.writeln(
+        '--env: \$$name contains a line break, which $envFileName cannot '
+        'hold. Store it in a file and use token_file instead.',
+      );
+      return null;
+    }
     captured[name] = value;
   }
+  return captured;
+}
+
+/// The default home of a service in [scope]: the system home, or the
+/// user's pub_relay home (`null` when there is none).
+String? _defaultServiceHome(svc.ServiceScope scope, _CliContext context) =>
+    scope == svc.ServiceScope.system
+    ? _systemServiceHome(context.baseEnvironment)
+    : pubRelayHome(environment: context.baseEnvironment);
+
+/// Builds the [_ServicePlan] for [args], or prints why it cannot and returns
+/// `null`.
+///
+/// With [installed] (`reconfigure`, `reinstall` with options), the plan
+/// starts from that service: its scope and home are kept unless `--system`
+/// or `--data-dir` is given, and its recorded `serve` options are kept
+/// unless given again (see [_mergeRecordedOptions]). Without it (`install`)
+/// only the options given count.
+///
+/// The configuration is resolved and validated against the environment the
+/// service will run with: its `PUB_RELAY_HOME`, the variables already in its
+/// env file, and the `--env` captures. The shell's other variables are not
+/// visible to a service, so a `token_env` that only the shell defines fails
+/// here, at install time, rather than when the service starts.
+///
+/// The configuration file found is baked into the service command as an
+/// absolute `--config`, as is `--cache-dir`: a service runs from a working
+/// directory of the service manager's choosing.
+_ServicePlan? _planService(
+  ArgResults args,
+  _CliContext context, {
+  svc.RegistryEntry? installed,
+}) {
+  final err = context.err;
+  final scope = args['system'] as bool
+      ? svc.ServiceScope.system
+      : installed?.scope ?? svc.ServiceScope.user;
+
+  final dataDir = args['data-dir'] as String?;
+  final installedHome = installed != null && installed.scope == scope
+      ? installed.environment[pubRelayHomeEnvVar]
+      : null;
+  final home = dataDir != null && dataDir.trim().isNotEmpty
+      ? p.normalize(p.absolute(dataDir.trim()))
+      : installedHome ?? _defaultServiceHome(scope, context);
+  if (home == null) {
+    err.writeln(
+      'Cannot tell the home directory for the service; pass --data-dir.',
+    );
+    return null;
+  }
+
+  final captured = _captureEnv(args, context);
+  if (captured == null) return null;
+  final options = installed == null
+      ? args
+      : _mergeRecordedOptions(args, installed.arguments);
 
   EnvFile? serviceEnvFile;
   try {
@@ -155,7 +235,7 @@ _ServicePlan? _planService(ArgResults args, _CliContext context) {
     // Only to find the configuration here; the file found is baked in.
     if (configEnv != null && configEnv.isNotEmpty) configEnvVar: configEnv,
   };
-  final loaded = _loadConfig(args, context, environment: serviceEnvironment);
+  final loaded = _loadConfig(options, context, environment: serviceEnvironment);
   if (loaded == null) {
     err.writeln(
       'The service would not start with this configuration. It sees only '
@@ -170,12 +250,12 @@ _ServicePlan? _planService(ArgResults args, _CliContext context) {
   }
 
   option('config', loaded.file);
-  option('host', args['host'] as String?);
-  option('port', args['port'] as String?);
-  final cacheDir = args['cache-dir'] as String?;
+  option('host', options['host'] as String?);
+  option('port', options['port'] as String?);
+  final cacheDir = options['cache-dir'] as String?;
   option('cache-dir', cacheDir == null ? null : p.absolute(cacheDir));
-  option('public-url', args['public-url'] as String?);
-  option('log-level', args['log-level'] as String?);
+  option('public-url', options['public-url'] as String?);
+  option('log-level', options['log-level'] as String?);
   if (Platform.isMacOS) option('log-file', _serviceLogFile(home));
 
   return _ServicePlan(
@@ -196,39 +276,87 @@ _ServicePlan? _planService(ArgResults args, _CliContext context) {
   );
 }
 
-/// Stores the plan's `--env` captures in the service's env file, and says
+/// Stores [captured] `--env` values in the env file at [envFile], and says
 /// so (names only).
-Future<void> _storeCaptured(_ServicePlan plan, _CliContext context) async {
-  if (plan.captured.isEmpty) return;
-  await updateEnvFile(plan.envFile, plan.captured);
+Future<void> _storeCaptured(
+  Map<String, String> captured,
+  String envFile,
+  _CliContext context,
+) async {
+  if (captured.isEmpty) return;
+  await updateEnvFile(envFile, captured);
   context.out.writeln(
-    'Stored ${(plan.captured.keys.toList()..sort()).join(', ')} in '
-    '${plan.envFile}.',
+    'Stored ${(captured.keys.toList()..sort()).join(', ')} in $envFile.',
   );
 }
 
-/// The installed service's descriptor rebuilt for *this* executable (so a
-/// reinstall refreshes the binary) from its recorded configuration, and its
-/// live status. `entry.arguments` is the command alone (no runtime script),
-/// so the runtime that installed it is never carried over.
+/// The installed service, or `null` when this user's registry has none.
+Future<svc.ServiceInfo?> _describeInstalled(
+  svc.DartServiceManager manager,
+) async {
+  try {
+    return await manager.describe(servicePackage, serviceName);
+  } on svc.ServiceNotFoundException {
+    return null;
+  }
+}
+
+/// Refuses (with a message, returning `false`) to change the installed
+/// service to another scope in place: `reconfigure` and `reinstall` would
+/// leave the definition of the old scope installed and running beside the
+/// new one. `service install --force` moves it, removing the old one.
+bool _checkSameScope(
+  svc.RegistryEntry installed,
+  svc.ServiceScope scope,
+  _CliContext context,
+) {
+  if (installed.scope == scope) return true;
+  context.err.writeln(
+    'The "$serviceName" service is installed in ${installed.scope.name} '
+    'scope; to move it to ${scope.name} scope, use `pub_relay service '
+    'install --force${scope == svc.ServiceScope.system ? ' --system' : ''} '
+    '…`, which removes the old one.',
+  );
+  return false;
+}
+
+/// [entry]'s service rebuilt for *this* executable, so a reinstall refreshes
+/// the binary, from its recorded configuration. `entry.arguments` is the
+/// command alone (no runtime script), so the runtime that installed it is
+/// never carried over.
+svc.ServiceDescriptor _descriptorForThisExecutable(svc.RegistryEntry entry) =>
+    svc.ServiceDescriptor.forCurrentExecutable(
+      packageName: servicePackage,
+      serviceName: serviceName,
+      description: entry.description,
+      arguments: entry.arguments,
+      environment: entry.environment,
+      scope: entry.scope,
+      restart: svc.RestartPolicy.always,
+    );
+
+/// The installed service rebuilt for this executable (see
+/// [_descriptorForThisExecutable]), and its live status.
 ///
 /// Throws [svc.ServiceNotFoundException] when it is not installed.
 Future<({svc.ServiceDescriptor descriptor, svc.ServiceStatus status})>
 _installedServiceForThisExecutable(svc.DartServiceManager manager) async {
   final info = await manager.describe(servicePackage, serviceName);
   return (
-    descriptor: svc.ServiceDescriptor.forCurrentExecutable(
-      packageName: servicePackage,
-      serviceName: serviceName,
-      description: info.entry.description,
-      arguments: info.entry.arguments,
-      environment: info.entry.environment,
-      scope: info.entry.scope,
-      restart: svc.RestartPolicy.always,
-    ),
+    descriptor: _descriptorForThisExecutable(info.entry),
     status: info.status,
   );
 }
+
+/// The message for a service missing from this user's registry: when a
+/// system service is defined, it was installed with sudo and is recorded in
+/// root's registry, so the command must run with sudo too.
+String _notInstalledMessage(_CliContext context) =>
+    context.systemServiceDefined()
+    ? 'The "$serviceName" service is installed machine-wide (system scope); '
+          'run this command with sudo.'
+    : 'The "$serviceName" service is not installed; install it with '
+          '`pub_relay service install`.';
 
 /// Runs a service manager [action], turning its exceptions into a message
 /// on stderr and an exit code.
@@ -239,10 +367,7 @@ Future<int> _runService(
   try {
     return await action();
   } on svc.ServiceNotFoundException {
-    context.err.writeln(
-      'The "$serviceName" service is not installed; install it with '
-      '`pub_relay service install`.',
-    );
+    context.err.writeln(_notInstalledMessage(context));
     return ExitCodes.failure;
   } on svc.ServiceAlreadyInstalledException {
     context.err.writeln(
@@ -382,11 +507,34 @@ class _ServiceInstallCommand extends Command<int> {
     if (args.rest.isNotEmpty) {
       usageException('unexpected arguments: ${args.rest.join(' ')}');
     }
-    final plan = _planService(args, context);
-    if (plan == null) return ExitCodes.config;
+    final dryRun = args['dry-run'] as bool;
+    final force = args['force'] as bool;
     final manager = context.serviceManager(verbose: args['verbose'] as bool);
-    if (args['dry-run'] as bool) {
-      return _runService(context, () async {
+    return _runService(context, () async {
+      final installed = await _describeInstalled(manager);
+      if (installed != null && !force && !dryRun) {
+        context.err.writeln(
+          'The "$serviceName" service is already installed. Use --force to '
+          'replace it, `pub_relay service reinstall` to refresh it, or '
+          '`pub_relay service reconfigure` to change its options.',
+        );
+        return ExitCodes.failure;
+      }
+      final plan = _planService(args, context);
+      if (plan == null) return ExitCodes.config;
+      // Installed with sudo, the system service is recorded in root's
+      // registry only: a user service would run beside it, on its port.
+      if (installed == null &&
+          !dryRun &&
+          plan.descriptor.scope == svc.ServiceScope.user &&
+          context.systemServiceDefined()) {
+        context.err.writeln(
+          'A machine-wide (system scope) "$serviceName" service is already '
+          'installed; manage it with sudo (`sudo pub_relay service …`).',
+        );
+        return ExitCodes.failure;
+      }
+      if (dryRun) {
         context.out.writeln(manager.renderDefinition(plan.descriptor));
         if (plan.captured.isNotEmpty) {
           context.out.writeln(
@@ -395,15 +543,18 @@ class _ServiceInstallCommand extends Command<int> {
           );
         }
         return ExitCodes.ok;
-      });
-    }
-    return _runService(context, () async {
-      await _storeCaptured(plan, context);
-      await manager.installDescriptor(
-        plan.descriptor,
-        startNow: true,
-        force: args['force'] as bool,
-      );
+      }
+      await _storeCaptured(plan.captured, plan.envFile, context);
+      if (installed != null) {
+        // --force: `reinstall` removes the installed service first (in
+        // whatever scope it has) and starts the new one. Installing over it
+        // instead would leave a running service on its old options, as
+        // starting an active systemd unit or a loaded launchd job does
+        // nothing.
+        await manager.reinstall(plan.descriptor, startNow: true);
+      } else {
+        await manager.installDescriptor(plan.descriptor, startNow: true);
+      }
       context.out.writeln(
         'Installed and started service "$serviceName" '
         '(${plan.descriptor.scope.name} scope, home ${plan.home}).',
@@ -436,19 +587,18 @@ class _ServiceReinstallCommand extends Command<int> {
   String get description =>
       'Reinstall the service onto this pub_relay executable (e.g. after '
       '`dart pub global activate pub_relay` installed a new version) and '
-      'start it. Without options the recorded ones are kept; with options, '
-      'they replace them.';
+      'start it. Its recorded options are kept; options given replace '
+      'theirs.';
 
   @override
   String get invocation => 'pub_relay service reinstall [options]';
 
-  /// Whether a configuration option was passed (anything but `--verbose`,
-  /// `--dry-run` and `--wait`): then the service is rebuilt from the
-  /// options rather than from its recorded configuration.
-  bool _hasConfigOverride(ArgResults args) => args.options.any(
-    (o) =>
-        !const {'verbose', 'dry-run', 'wait'}.contains(o) && args.wasParsed(o),
-  );
+  /// Whether a `serve` option or `--data-dir` was given: then the service
+  /// is rebuilt (and its configuration validated again) with them merged
+  /// over the recorded ones. `--system` and `--env` alone do not rebuild
+  /// it: the first only confirms the scope, the second only adds secrets.
+  bool _hasConfigOverride(ArgResults args) =>
+      [..._recordedServeOptions, 'data-dir'].any(args.wasParsed);
 
   @override
   Future<int> run() async {
@@ -456,27 +606,67 @@ class _ServiceReinstallCommand extends Command<int> {
     if (args.rest.isNotEmpty) {
       usageException('unexpected arguments: ${args.rest.join(' ')}');
     }
-    _ServicePlan? plan;
-    if (_hasConfigOverride(args)) {
-      plan = _planService(args, context);
-      if (plan == null) return ExitCodes.config;
-    }
     final manager = context.serviceManager(verbose: args['verbose'] as bool);
     return _runService(context, () async {
-      final descriptor =
-          plan?.descriptor ??
-          (await _installedServiceForThisExecutable(manager)).descriptor;
+      final installed = (await _describeInstalled(manager))?.entry;
+      final svc.ServiceDescriptor descriptor;
+      final Map<String, String> captured;
+      final String envFile;
+      RelayConfig? config;
+      if (_hasConfigOverride(args)) {
+        final plan = _planService(args, context, installed: installed);
+        if (plan == null) return ExitCodes.config;
+        if (installed != null &&
+            !_checkSameScope(installed, plan.descriptor.scope, context)) {
+          return ExitCodes.config;
+        }
+        (descriptor, captured, envFile, config) = (
+          plan.descriptor,
+          plan.captured,
+          plan.envFile,
+          plan.config,
+        );
+      } else {
+        if (installed == null) {
+          context.err.writeln(_notInstalledMessage(context));
+          return ExitCodes.failure;
+        }
+        if (args['system'] as bool &&
+            !_checkSameScope(installed, svc.ServiceScope.system, context)) {
+          return ExitCodes.config;
+        }
+        final home =
+            installed.environment[pubRelayHomeEnvVar] ??
+            _defaultServiceHome(installed.scope, context);
+        final values = _captureEnv(args, context);
+        if (values == null) return ExitCodes.config;
+        if (home == null && values.isNotEmpty) {
+          context.err.writeln(
+            'Cannot tell the service\'s home directory for --env; pass '
+            '--data-dir.',
+          );
+          return ExitCodes.config;
+        }
+        descriptor = _descriptorForThisExecutable(installed);
+        captured = values;
+        envFile = home == null ? '' : envFilePath(home);
+      }
       if (args['dry-run'] as bool) {
         context.out.writeln(manager.renderDefinition(descriptor));
+        if (captured.isNotEmpty) {
+          context.out.writeln(
+            '(would store ${captured.keys.join(', ')} in $envFile)',
+          );
+        }
         return ExitCodes.ok;
       }
-      if (plan != null) await _storeCaptured(plan, context);
+      await _storeCaptured(captured, envFile, context);
       await manager.reinstall(descriptor, startNow: true);
       context.out.writeln(
         'Reinstalled and started service "$serviceName" '
         '(${descriptor.scope.name} scope, pub_relay $pubRelayVersion).',
       );
-      if (plan != null) await _reportHealth(args, plan.config, context);
+      if (config != null) await _reportHealth(args, config, context);
       return ExitCodes.ok;
     });
   }
@@ -494,8 +684,9 @@ class _ServiceReconfigureCommand extends Command<int> {
 
   @override
   String get description =>
-      'Replace the installed service\'s options, keeping its state: a '
-      'running service is restarted with them, a stopped one stays stopped.';
+      'Change the installed service\'s options: those given replace the '
+      'recorded ones, the others are kept. A running service is restarted '
+      'with them, a stopped one stays stopped.';
 
   @override
   String get invocation => 'pub_relay service reconfigure [options]';
@@ -506,11 +697,19 @@ class _ServiceReconfigureCommand extends Command<int> {
     if (args.rest.isNotEmpty) {
       usageException('unexpected arguments: ${args.rest.join(' ')}');
     }
-    final plan = _planService(args, context);
-    if (plan == null) return ExitCodes.config;
     final manager = context.serviceManager(verbose: args['verbose'] as bool);
     return _runService(context, () async {
-      await _storeCaptured(plan, context);
+      final installed = (await _describeInstalled(manager))?.entry;
+      if (installed == null) {
+        context.err.writeln(_notInstalledMessage(context));
+        return ExitCodes.failure;
+      }
+      final plan = _planService(args, context, installed: installed);
+      if (plan == null) return ExitCodes.config;
+      if (!_checkSameScope(installed, plan.descriptor.scope, context)) {
+        return ExitCodes.config;
+      }
+      await _storeCaptured(plan.captured, plan.envFile, context);
       await manager.reconfigure(plan.descriptor);
       context.out.writeln('Reconfigured service "$serviceName".');
       return ExitCodes.ok;
@@ -634,11 +833,19 @@ class _ServiceStatusCommand extends _ServiceActionCommand {
       final status = await manager.status(servicePackage, serviceName);
       context.out.writeln('$serviceName: ${status.name}');
     } on svc.ServiceNotFoundException {
-      context.out.writeln('$serviceName: not installed');
+      context.out.writeln(_notInstalledStatus(context));
     }
     return ExitCodes.ok;
   }
 }
+
+/// What `status` and `info` print for a service missing from this user's
+/// registry (see [_notInstalledMessage]).
+String _notInstalledStatus(_CliContext context) =>
+    context.systemServiceDefined()
+    ? '$serviceName: installed machine-wide (system scope); run with sudo '
+          'to see it'
+    : '$serviceName: not installed';
 
 class _ServiceInfoCommand extends _ServiceActionCommand {
   _ServiceInfoCommand(super.context);
@@ -657,7 +864,7 @@ class _ServiceInfoCommand extends _ServiceActionCommand {
     try {
       info = await manager.describe(servicePackage, serviceName);
     } on svc.ServiceNotFoundException {
-      context.out.writeln('$serviceName: not installed');
+      context.out.writeln(_notInstalledStatus(context));
       return ExitCodes.ok;
     }
     context.out.write(_formatServiceInfo(info));

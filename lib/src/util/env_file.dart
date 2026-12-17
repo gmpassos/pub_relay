@@ -134,11 +134,9 @@ EnvFile? readEnvFile(String path) {
 /// line, comments included, is kept. New names are appended.
 ///
 /// The file is written to a temporary file in the same directory, restricted
-/// to its owner (mode 600 on POSIX) before any secret is written to it, then
-/// renamed over [path], so a reader never sees a partial file and the
-/// secrets are never readable by others, even briefly. On Windows the file
-/// inherits the access rules of its directory, which under the user profile
-/// is readable by that user only.
+/// to its owner (see [restrictToOwner]) before any secret is written to it,
+/// then renamed over [path], so a reader never sees a partial file and the
+/// secrets are never readable by others, even briefly.
 ///
 /// Throws [ArgumentError] for an invalid name or a value with a line break,
 /// which this format cannot hold.
@@ -162,16 +160,19 @@ Future<void> updateEnvFile(String path, Map<String, String> values) async {
   // A trailing newline leaves an empty last element; it is re-added below.
   if (existing.isNotEmpty && existing.last.isEmpty) existing.removeLast();
 
-  final pending = Map.of(values);
+  // The first assignment of a name is replaced in place; later assignments
+  // of it are dropped, since the reader lets the last one win and would
+  // otherwise keep the old value.
+  final written = <String>{};
   final lines = <String>[
     for (final line in existing)
-      switch (_parseLine(line)) {
-        (final String name, String _) when pending.containsKey(name) =>
-          '$name=${_quoteForFile(pending.remove(name)!)}',
-        _ => line,
+      ...switch (_parseLine(line)) {
+        (final String name, String _) when values.containsKey(name) =>
+          written.add(name) ? ['$name=${_quoteForFile(values[name]!)}'] : [],
+        _ => [line],
       },
-    for (final MapEntry(:key, :value) in pending.entries)
-      '$key=${_quoteForFile(value)}',
+    for (final MapEntry(:key, :value) in values.entries)
+      if (!written.contains(key)) '$key=${_quoteForFile(value)}',
   ];
 
   await file.parent.create(recursive: true);
@@ -193,14 +194,40 @@ Future<void> updateEnvFile(String path, Map<String, String> values) async {
   }
 }
 
-/// Makes [path] readable and writable by its owner only (mode 600). Does
-/// nothing on Windows, which has no POSIX modes.
-Future<void> restrictToOwner(String path) async {
-  if (Platform.isWindows) return;
-  final result = await Process.run('chmod', ['600', path]);
+/// Makes [path] readable and writable by its owner only.
+///
+/// - POSIX: mode 600.
+/// - Windows: the inherited access rules are removed and full control is
+///   granted only to the current user, SYSTEM and Administrators (by their
+///   well-known SIDs, which do not depend on the system language).
+///   Inheritance matters there: a file under `%ProgramData%`, the home of a
+///   `--system` service, would otherwise inherit read access for every
+///   local user (`BUILTIN\Users`).
+Future<void> restrictToOwner(
+  String path, {
+  Map<String, String>? environment,
+}) async {
+  final ProcessResult result;
+  if (Platform.isWindows) {
+    final env = environment ?? Platform.environment;
+    final user = env['USERNAME'];
+    final domain = env['USERDOMAIN'];
+    result = await Process.run('icacls', [
+      path,
+      '/inheritance:r',
+      '/grant:r',
+      if (user != null && user.isNotEmpty)
+        '${domain == null || domain.isEmpty ? '' : '$domain\\'}$user:F',
+      '*S-1-5-18:F', // SYSTEM
+      '*S-1-5-32-544:F', // Administrators
+    ]);
+  } else {
+    result = await Process.run('chmod', ['600', path]);
+  }
   if (result.exitCode != 0) {
     throw FileSystemException(
-      'cannot restrict permissions: ${'${result.stderr}'.trim()}',
+      'cannot restrict permissions: '
+      '${'${result.stderr}'.trim()}${'${result.stdout}'.trim()}',
       path,
     );
   }

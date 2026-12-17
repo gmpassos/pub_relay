@@ -78,6 +78,7 @@ class _UpdateCommand extends Command<int> {
 
   StringSink get out => context.out;
   StringSink get err => context.err;
+  UpdateProcesses get processes => context.updateProcesses;
 
   @override
   Future<int> run() async {
@@ -179,7 +180,7 @@ class _UpdateCommand extends Command<int> {
       return ExitCodes.unavailable;
     }
     final command = install.updateCommand(dart: dart, version: to);
-    final elevated = await _isElevated();
+    final elevated = await processes.isElevated();
 
     out
       ..writeln()
@@ -193,7 +194,7 @@ class _UpdateCommand extends Command<int> {
       _warnStaleService(install, service);
     }
     if (args['dry-run'] as bool) return ExitCodes.ok;
-    if (!(args['yes'] as bool) && stdin.hasTerminal) {
+    if (!(args['yes'] as bool) && processes.hasTerminal()) {
       out.write('Continue? [Y/n] ');
       final answer = stdin.readLineSync()?.trim().toLowerCase() ?? '';
       if (answer == 'n' || answer == 'no') {
@@ -202,7 +203,7 @@ class _UpdateCommand extends Command<int> {
       }
     }
 
-    final code = await _runInherited(command);
+    final code = await processes.runInherited(command);
     if (code != 0) {
       err.writeln(
         '`${displayCommand(command.skip(1).toList())}` failed (exit $code); '
@@ -218,7 +219,7 @@ class _UpdateCommand extends Command<int> {
       if (service != null) _warnStaleService(install, service);
       return ExitCodes.ok;
     }
-    final now = await _versionOf(launcher);
+    final now = await processes.versionOf(launcher);
     out.writeln('Now:       pub_relay ${now ?? '?'}');
     if (target != null && now != null && now != target) {
       out.writeln(
@@ -286,12 +287,12 @@ class _UpdateCommand extends Command<int> {
 
     var refreshed = false;
     if (!service.needsElevation) {
-      refreshed = await _runInherited(refresh(logFile)) == 0;
+      refreshed = await processes.runInherited(refresh(logFile)) == 0;
     } else {
       final command = refresh(elevated ? logFile : adminLogFile);
       if (elevated) {
-        refreshed = await _runInherited(command) == 0;
-      } else if (mayElevate && stdin.hasTerminal) {
+        refreshed = await processes.runInherited(command) == 0;
+      } else if (mayElevate && processes.hasTerminal()) {
         out.writeln(
           Platform.isWindows
               ? 'The system service needs administrator rights: approve the '
@@ -302,7 +303,7 @@ class _UpdateCommand extends Command<int> {
         final before = adminLogFile.existsSync()
             ? adminLogFile.lengthSync()
             : 0;
-        final code = await _runInherited(elevatedCommand(command));
+        final code = await processes.runInherited(elevatedCommand(command));
         if (Platform.isWindows && adminLogFile.existsSync()) {
           // The elevated run had its own window; show what it did.
           final raf = adminLogFile.openSync()..setPositionSync(before);

@@ -96,6 +96,24 @@ void main() {
       expect(readEnvFile(path)!.malformedLines, [6]);
     });
 
+    test('replaces every assignment of a name, not only the first', () async {
+      File(path)
+        ..createSync(recursive: true)
+        ..writeAsStringSync('TOKEN=old1\nOTHER=x\nexport TOKEN=old2\n');
+      await updateEnvFile(path, {'TOKEN': 'new'});
+      expect(File(path).readAsStringSync(), 'TOKEN=new\nOTHER=x\n');
+      expect(readEnvFile(path)!.values['TOKEN'], 'new');
+    });
+
+    test('Windows: no access is inherited from the directory', () async {
+      await updateEnvFile(path, {'TOKEN': 'abc'});
+      final acl = '${(await Process.run('icacls', [path])).stdout}';
+      // Under %ProgramData% every local user would inherit read access.
+      expect(acl, isNot(contains(r'BUILTIN\Users')));
+      expect(acl, isNot(contains('(I)')), reason: 'inherited entries');
+      expect(acl, contains('NT AUTHORITY\\SYSTEM'));
+    }, testOn: 'windows');
+
     test('quotes values that would not read back unchanged', () async {
       const tricky = {
         'EMPTY': '',

@@ -60,6 +60,33 @@ typedef InstallationDetector = Installation? Function();
 typedef LatestVersionLookup =
     Future<String?> Function(String package, HostedSource source);
 
+/// The process-level operations of `pub_relay update`: running the
+/// installer and the new binary, and asking about privileges and the
+/// terminal. Tests replace them so that no real installer or `sudo` runs.
+class UpdateProcesses {
+  /// Runs a command attached to this terminal; returns its exit code.
+  final Future<int> Function(List<String> argv) runInherited;
+
+  /// The version a pub_relay launcher reports, or `null`.
+  final Future<String?> Function(List<String> launcher) versionOf;
+
+  /// Whether this process runs as root/Administrator.
+  final Future<bool> Function() isElevated;
+
+  /// Whether stdin is a terminal, so a prompt can be answered.
+  final bool Function() hasTerminal;
+
+  const UpdateProcesses({
+    this.runInherited = _runInherited,
+    this.versionOf = _versionOf,
+    this.isElevated = _isElevated,
+    this.hasTerminal = _stdinHasTerminal,
+  });
+}
+
+/// Whether stdin is a terminal (the default [UpdateProcesses.hasTerminal]).
+bool _stdinHasTerminal() => stdin.hasTerminal;
+
 /// Runs the CLI with [args] and returns the exit code.
 ///
 /// [out] and [err] default to stdout and stderr. [environment] defaults to
@@ -69,9 +96,11 @@ typedef LatestVersionLookup =
 /// tests reach a server started by `serve`; [stopSignal] completing stops
 /// it (instead of SIGINT/SIGTERM).
 ///
-/// [serviceManager], [detectInstall] and [latestVersion] replace the OS
-/// service manager, installation detection and the pub.dev version lookup,
-/// so tests never touch the real system or network.
+/// [serviceManager], [detectInstall], [latestVersion], [updateProcesses]
+/// and [systemServiceDefined] replace the OS service manager, installation
+/// detection, the pub.dev version lookup, the processes `update` runs and
+/// the check for a system service definition, so tests never touch the
+/// real system or network.
 Future<int> runCli(
   List<String> args, {
   StringSink? out,
@@ -82,6 +111,8 @@ Future<int> runCli(
   ServiceManagerFactory? serviceManager,
   InstallationDetector? detectInstall,
   LatestVersionLookup? latestVersion,
+  UpdateProcesses updateProcesses = const UpdateProcesses(),
+  bool Function()? systemServiceDefined,
 }) async {
   final errSink = err ?? stderr;
   final baseEnvironment = environment ?? Platform.environment;
@@ -104,6 +135,8 @@ Future<int> runCli(
     serviceManager: serviceManager ?? _defaultServiceManager,
     detectInstall: detectInstall ?? detectInstallation,
     latestVersion: latestVersion ?? latestHostedVersion,
+    updateProcesses: updateProcesses,
+    systemServiceDefined: systemServiceDefined ?? _systemServiceDefined,
   );
   final runner =
       CommandRunner<int>(
@@ -167,13 +200,28 @@ EnvFile? _loadHomeEnvFile(Map<String, String> environment, StringSink err) {
     err.writeln('warning: cannot read ${e.path}: ${e.message}');
     return null;
   }
-  if (envFile != null && envFile.malformedLines.isNotEmpty) {
-    err.writeln(
-      'warning: ${envFile.path}: ignored malformed line(s) '
-      '${envFile.malformedLines.join(', ')} (expected NAME=value)',
-    );
-  }
+  final warning = _envFileWarning(envFile);
+  if (warning != null) err.writeln(warning);
   return envFile;
+}
+
+/// The warning about [envFile]'s malformed lines, or `null` when it has
+/// none. Lines are named by number only, since a line may hold a secret.
+/// Printed by [runCli], and again into `serve --log-file`, where a service
+/// with no visible stderr would otherwise never show it.
+String? _envFileWarning(EnvFile? envFile) =>
+    envFile == null || envFile.malformedLines.isEmpty
+    ? null
+    : 'warning: ${envFile.path}: ignored malformed line(s) '
+          '${envFile.malformedLines.join(', ')} (expected NAME=value)';
+
+/// Whether a system-scope pub_relay service is defined on this machine (its
+/// systemd unit or launchd plist exists). A service installed with `sudo`
+/// is recorded in root's service registry only, so without sudo the
+/// `service` commands find it only this way.
+bool _systemServiceDefined() {
+  final path = systemDefinitionPath();
+  return path != null && File(path).existsSync();
 }
 
 /// The production [ServiceManagerFactory]: the platform's service manager
@@ -209,8 +257,15 @@ class _CliContext {
   final ServiceManagerFactory serviceManager;
   final InstallationDetector detectInstall;
   final LatestVersionLookup latestVersion;
+  final UpdateProcesses updateProcesses;
+
+  /// Whether the OS has a system-scope pub_relay service definition (see
+  /// [_systemServiceDefined]).
+  final bool Function() systemServiceDefined;
 
   _CliContext({
+    required this.updateProcesses,
+    required this.systemServiceDefined,
     required this.out,
     required this.err,
     required this.environment,
@@ -291,16 +346,20 @@ typedef _LoadedConfig = ({RelayConfig config, String source, String? file});
 ///
 /// [environment] replaces the context's environment: `service install`
 /// passes the environment the service will run with, so the configuration
-/// is validated against what the service will see.
+/// is validated against what the service will see. Problems are written to
+/// [err] (default: the context's stderr; `serve --log-file` passes the log
+/// file, since a service's stderr may go nowhere).
 _LoadedConfig? _loadConfig(
   ArgResults results,
   _CliContext context, {
   Map<String, String>? environment,
+  StringSink? err,
 }) {
+  final errSink = err ?? context.err;
   final portText = results['port'] as String?;
   final port = portText == null ? null : int.tryParse(portText);
   if (portText != null && port == null) {
-    context.err.writeln('--port: "$portText" is not a number');
+    errSink.writeln('--port: "$portText" is not a number');
     return null;
   }
   final overrides = ConfigOverrides(
@@ -367,7 +426,7 @@ _LoadedConfig? _loadConfig(
       file: null,
     );
   } on ConfigException catch (e) {
-    context.err.writeln(e);
+    errSink.writeln(e);
     return null;
   }
 }
@@ -493,9 +552,8 @@ class _ServeCommand extends Command<int> {
 
   @override
   Future<int> run() async {
-    final loaded = _loadConfig(argResults!, context);
-    if (loaded == null) return ExitCodes.config;
-
+    // The log file is opened first, so that configuration problems land in
+    // it: a service's stderr may be discarded (launchd keeps none).
     final logFilePath = argResults!['log-file'] as String?;
     IOSink? logFile;
     if (logFilePath != null && logFilePath.isNotEmpty) {
@@ -507,11 +565,20 @@ class _ServeCommand extends Command<int> {
       }
     }
     try {
-      return await _serve(
-        loaded,
-        logFile ?? context.out,
-        logFile ?? context.err,
-      );
+      final err = logFile ?? context.err;
+      if (logFile != null) {
+        final warning = _envFileWarning(context.envFile);
+        if (warning != null) logFile.writeln(warning);
+      }
+      final loaded = _loadConfig(argResults!, context, err: err);
+      if (loaded == null) {
+        logFile?.writeln(
+          '${DateTime.now().toUtc().toIso8601String()} pub_relay '
+          '$pubRelayVersion did not start: invalid configuration (above).',
+        );
+        return ExitCodes.config;
+      }
+      return await _serve(loaded, logFile ?? context.out, err);
     } finally {
       await logFile?.close();
     }
