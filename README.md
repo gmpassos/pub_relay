@@ -932,11 +932,17 @@ upstreams:
 - **When it is read.** The token is read when the relay starts, never
   copied, and redacted from logs like every other secret. After a new
   `onepub login`, restart the relay (`pub_relay service restart`).
+- **Another organisation.** With the url left out, logging into another
+  organisation changes the upstream's url. The relay then refuses to start
+  rather than mix the two organisations' cached packages. Give the upstream a
+  new `id` (one cache per organisation), or delete its directory in the
+  cache.
 - **As a service.** A user service (`pub_relay service install`) is given
   the installing user's `HOME`, `XDG_CONFIG_HOME`, `APPDATA` and
-  `ONEPUB_PATH`, so it finds the same login. A `--system` service runs as
-  root, which has no `onepub login`; use `token_env` or `token_file`
-  there.
+  `ONEPUB_PATH`, so it finds the same login. A service installed by 1.1.0
+  gets them at its next `pub_relay service reinstall` or `pub_relay update`.
+  A `--system` service runs as root, which has no `onepub login`; use
+  `token_env` or `token_file` there.
 
 A complete example with pub.dev, OnePub and a private repository using
 passthrough is in [`example/pub_relay.yaml`](example/pub_relay.yaml).

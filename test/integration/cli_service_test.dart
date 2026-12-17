@@ -294,6 +294,33 @@ routes:
       expect(out, isNot(contains('ONEPUB_PATH')));
     });
 
+    test(
+      'reinstall adds the location variables a 1.1.0 record lacks',
+      () async {
+        // As 1.1.0 recorded it: the home only.
+        final (code, _, err) = await run([
+          'service',
+          'install',
+          '--wait',
+          '0s',
+        ]);
+        expect(code, 0, reason: err);
+        expect(driver.installed['pub_relay:relay']!.environment.keys, [
+          'PUB_RELAY_HOME',
+        ]);
+        final (again, _, againErr) = await run(
+          ['service', 'reinstall'],
+          environment: {'HOME': '/home/u', 'ONEPUB_PATH': '/home/u/op'},
+        );
+        expect(again, 0, reason: againErr);
+        expect(driver.installed['pub_relay:relay']!.environment, {
+          'HOME': '/home/u',
+          'ONEPUB_PATH': '/home/u/op',
+          'PUB_RELAY_HOME': home,
+        });
+      },
+    );
+
     test('--data-dir sets the home', () async {
       final data = p.join(dir.path, 'data');
       final (code, out, err) = await run([

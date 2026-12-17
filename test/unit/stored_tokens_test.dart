@@ -171,6 +171,63 @@ void main() {
       expect('${login.hostedUrl}', 'https://onepub.dev/api/org123/');
     });
 
+    test('a server URL with a trailing slash', () {
+      writeOnePubLogin(onepubUrl: 'https://op.example.com/base/');
+      expect(
+        '${readOnePubLogin(environment: env).hostedUrl}',
+        'https://op.example.com/base/api/org123/',
+      );
+    });
+
+    test('defaults to the process environment', () {
+      // The real user's files: only the paths are checked.
+      expect(onepubSettingsFile(), anyOf(isNull, endsWith('onepub.yaml')));
+      expect(dartConfigDirectory(), anyOf(isNull, endsWith('dart')));
+    });
+
+    test('unreadable settings and token store are reported', () async {
+      writeOnePubLogin();
+      writeTokens([]);
+      final settings = p.join(home.path, '.onepub', 'onepub.yaml');
+      final tokens = p.join(
+        dartConfigDirectory(environment: env)!,
+        pubTokensFileName,
+      );
+      await Process.run('chmod', ['000', settings, tokens]);
+      addTearDown(() => Process.run('chmod', ['600', settings, tokens]));
+      expect(
+        () => readOnePubLogin(environment: env),
+        throwsA(
+          isA<OnePubLoginException>().having(
+            (e) => e.message,
+            'message',
+            startsWith('cannot read'),
+          ),
+        ),
+      );
+      expect(
+        () => readPubToken(
+          Uri.parse('https://onepub.dev/api/org123/'),
+          environment: env,
+        ),
+        throwsA(
+          isA<PubTokenException>().having(
+            (e) => e.message,
+            'message',
+            startsWith('cannot read'),
+          ),
+        ),
+      );
+    }, testOn: '!windows');
+
+    test('reads an organisation id that YAML parses as a number', () {
+      writeOnePubLogin(organisationId: '20241117');
+      expect(
+        '${readOnePubLogin(environment: env).hostedUrl}',
+        'https://onepub.dev/api/20241117/',
+      );
+    });
+
     test('defaults the server, and honours ONEPUB_PATH', () {
       final dir = p.join(home.path, 'elsewhere');
       File(p.join(dir, 'onepub.yaml'))
@@ -289,6 +346,22 @@ upstreams:
       expect(token.source, startsWith('dart pub token, '));
     });
 
+    test('dart_pub: a token stored as a variable name', () {
+      writeTokens([
+        {'url': 'https://pub.example.com/', 'env': 'PRIVATE_PUB_TOKEN'},
+      ]);
+      env['PRIVATE_PUB_TOKEN'] = 'from-variable';
+      final token = parse('''
+upstreams:
+  - id: private
+    url: https://pub.example.com
+    auth:
+      token_from: dart_pub
+''').upstreams['private']!.auth.token!;
+      expect(token.value, 'from-variable');
+      expect(token.source, endsWith('env:PRIVATE_PUB_TOKEN'));
+    });
+
     test('reports a missing login or token', () {
       expect(
         problems('''
@@ -318,6 +391,32 @@ upstreams:
       token_from: dart_pub
 '''),
         [contains('dart pub token add https://pub.example.com/')],
+      );
+    });
+
+    test('refuses an empty token setting instead of an empty token', () {
+      for (final key in ['token_from', 'token_env', 'token_file']) {
+        expect(
+          problems('''
+upstreams:
+  - id: a
+    url: https://pub.example.com/
+    auth:
+      $key:
+'''),
+          [contains('auth.$key: must not be empty')],
+          reason: key,
+        );
+      }
+      expect(
+        problems('''
+upstreams:
+  - id: a
+    url: https://pub.example.com/
+    auth:
+      token_env: ""
+'''),
+        [contains('must not be empty')],
       );
     });
 

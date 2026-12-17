@@ -1174,7 +1174,7 @@ class _ConfigParser {
     }
     switch (present.single) {
       case 'token_env':
-        final name = _string(map, 'token_env', path);
+        final name = _nonEmptyString(map, 'token_env', path);
         if (name == null) return null;
         final value = environment[name]?.trim();
         if (value == null || value.isEmpty) {
@@ -1185,7 +1185,7 @@ class _ConfigParser {
         }
         return Secret(value, source: 'env:$name');
       case 'token_file':
-        final file = _string(map, 'token_file', path);
+        final file = _nonEmptyString(map, 'token_file', path);
         if (file == null) return null;
         final resolved = _resolvePath(file);
         try {
@@ -1210,7 +1210,7 @@ class _ConfigParser {
           );
           return null;
         }
-        final value = _string(map, 'token', path);
+        final value = _nonEmptyString(map, 'token', path);
         return value == null ? null : Secret(value, source: 'inline');
     }
   }
@@ -1231,7 +1231,7 @@ class _ConfigParser {
       problems.add('$path: use only one of token_from, ${others.join(', ')}');
       return null;
     }
-    final from = _string(map, 'token_from', path);
+    final from = _nonEmptyString(map, 'token_from', path);
     if (from == null) return null;
     if (from != _tokenFromOnePub && from != _tokenFromDartPub) {
       problems.add(
@@ -1351,6 +1351,23 @@ class _ConfigParser {
     if (value is String) return value;
     if (value is num || value is bool) return '$value';
     problems.add('${_key(parent, key)}: must be a string');
+    return null;
+  }
+
+  /// Like [_string], for a key that is present and needs a value: an empty
+  /// one (`token_env:` with nothing after it) is a problem, not a silent
+  /// `null`. Callers that fall back to a placeholder on `null` rely on a
+  /// problem having been recorded, or the placeholder would be used.
+  String? _nonEmptyString(
+    Map<Object?, Object?> map,
+    String key,
+    String parent,
+  ) {
+    final value = _string(map, key, parent);
+    if (value != null && value.trim().isNotEmpty) return value;
+    if (value != null || map[key] == null) {
+      problems.add('${_key(parent, key)}: must not be empty');
+    }
     return null;
   }
 

@@ -247,11 +247,7 @@ _ServicePlan? _planService(
   // of the definition, which `service info` prints and others may read.
   final definitionEnvironment = <String, String>{
     pubRelayHomeEnvVar: home,
-    if (scope == svc.ServiceScope.user)
-      for (final name in _userLocationVariables)
-        if (context.baseEnvironment[name] case final String value
-            when value.isNotEmpty)
-          name: value,
+    if (scope == svc.ServiceScope.user) ..._userLocations(context),
   };
   final configEnv = context.baseEnvironment[configEnvVar];
   final serviceEnvironment = <String, String>{
@@ -344,30 +340,52 @@ bool _checkSameScope(
   return false;
 }
 
+/// The [_userLocationVariables] of [context]'s environment that are set: what
+/// a user service is given so `auth.token_from` finds the user's login.
+Map<String, String> _userLocations(_CliContext context) => {
+  for (final name in _userLocationVariables)
+    if (context.baseEnvironment[name] case final String value
+        when value.isNotEmpty)
+      name: value,
+};
+
 /// [entry]'s service rebuilt for *this* executable, so a reinstall refreshes
 /// the binary, from its recorded configuration. `entry.arguments` is the
 /// command alone (no runtime script), so the runtime that installed it is
 /// never carried over.
-svc.ServiceDescriptor _descriptorForThisExecutable(svc.RegistryEntry entry) =>
-    svc.ServiceDescriptor.forCurrentExecutable(
-      packageName: servicePackage,
-      serviceName: serviceName,
-      description: entry.description,
-      arguments: entry.arguments,
-      environment: entry.environment,
-      scope: entry.scope,
-      restart: svc.RestartPolicy.always,
-    );
+///
+/// A user service also gets the current user's location variables that its
+/// record lacks (see [_userLocations]); the recorded ones win. A service
+/// recorded before they were added (1.1.0) gets them on its next
+/// `reinstall` or `pub_relay update`.
+svc.ServiceDescriptor _descriptorForThisExecutable(
+  svc.RegistryEntry entry,
+  _CliContext context,
+) => svc.ServiceDescriptor.forCurrentExecutable(
+  packageName: servicePackage,
+  serviceName: serviceName,
+  description: entry.description,
+  arguments: entry.arguments,
+  environment: {
+    if (entry.scope == svc.ServiceScope.user) ..._userLocations(context),
+    ...entry.environment,
+  },
+  scope: entry.scope,
+  restart: svc.RestartPolicy.always,
+);
 
 /// The installed service rebuilt for this executable (see
 /// [_descriptorForThisExecutable]), and its live status.
 ///
 /// Throws [svc.ServiceNotFoundException] when it is not installed.
 Future<({svc.ServiceDescriptor descriptor, svc.ServiceStatus status})>
-_installedServiceForThisExecutable(svc.DartServiceManager manager) async {
+_installedServiceForThisExecutable(
+  svc.DartServiceManager manager,
+  _CliContext context,
+) async {
   final info = await manager.describe(servicePackage, serviceName);
   return (
-    descriptor: _descriptorForThisExecutable(info.entry),
+    descriptor: _descriptorForThisExecutable(info.entry, context),
     status: info.status,
   );
 }
@@ -664,7 +682,7 @@ class _ServiceReinstallCommand extends Command<int> {
           );
           return ExitCodes.config;
         }
-        descriptor = _descriptorForThisExecutable(installed);
+        descriptor = _descriptorForThisExecutable(installed, context);
         captured = values;
         envFile = home == null ? '' : envFilePath(home);
       }

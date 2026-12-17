@@ -107,9 +107,14 @@ OnePubLogin readOnePubLogin({Map<String, String>? environment}) {
     throw OnePubLoginException('$file is not valid YAML');
   }
   final settings = yaml is Map ? yaml : const {};
-  final organisationId = settings['organisationId'];
-  if (organisationId is! String ||
-      organisationId.isEmpty ||
+  // YAML reads an unquoted id of digits (or shaped like a number) as a
+  // number, so any scalar is taken as its text.
+  final organisationId = switch (settings['organisationId']) {
+    final String s => s,
+    final num n => '$n',
+    _ => '',
+  };
+  if (organisationId.isEmpty ||
       organisationId == 'OrganisationId_not_set' ||
       !RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(organisationId)) {
     throw OnePubLoginException(

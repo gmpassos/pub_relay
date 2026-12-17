@@ -14,7 +14,13 @@
   name.
 - A user service gets the installing user's `HOME`, `XDG_CONFIG_HOME`,
   `APPDATA` and `ONEPUB_PATH`, so `token_from` finds the same login. These
-  are locations, not secrets.
+  are locations, not secrets. A service installed by 1.1.0 gets them at its
+  next `service reinstall` or `pub_relay update`.
+
+### Fixed
+
+- An empty `token_env:`, `token_file:` or `token:` is now a configuration
+  error. Before, the relay started with an empty upstream token.
 
 ## 1.1.0
 
