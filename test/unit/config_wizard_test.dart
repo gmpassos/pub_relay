@@ -19,6 +19,8 @@ class Wizard {
 
   Wizard._(this.term, this.app, this.done);
 
+  ConfigWizardView get view => app.view;
+
   static Future<Wizard> start(ConfigSession session) async {
     final term = FakeTerminal(cols: 120, rows: 36);
     final app = ConfigWizardApp(terminal: term, session: session);
@@ -554,6 +556,158 @@ upstreams:
       expect(s.pendingSecrets.map((x) => x.where), [
         '\$CI_TOKEN in pub_relay.env',
       ]);
+    });
+  });
+
+  group('routes and references', () {
+    const text = '''
+git:
+  sources:
+    - id: gh
+      url: https://github.com
+      repositories: [acme/*]
+upstreams:
+  - id: acme
+    git:
+      source: gh
+      convention: {repository: 'acme/{{package}}', names: [acme_*]}
+  - id: main
+    url: https://pub.dev
+routes:
+  - prefix: /
+    upstreams: [acme, main]
+auth:
+  tokens:
+    - name: legacy
+      token: inline-token-0123456789
+security:
+  allow_inline_secrets: true
+''';
+
+    test('routes with several upstreams follow renames and removals', () async {
+      final s = session(text)..isNew = false;
+      final w = await Wizard.start(s);
+      // Routes: edit "/" to a single upstream, then back to two.
+      await w.press([for (var i = 0; i < 5; i++) Keys.down, Keys.enter]);
+      expect(w.screen, contains('acme, main'));
+      await w.press([Keys.enter, Keys.down]);
+      await w.press([for (var i = 0; i < 10; i++) Keys.backspace, 'main']);
+      await w.submitFromTop();
+      expect(s.document.get(['routes', 0, 'upstream']), 'main');
+      expect(s.document.get(['routes', 0, 'upstreams']), isNull);
+      await w.press([Keys.enter, Keys.down]);
+      await w.press([for (var i = 0; i < 4; i++) Keys.backspace, 'acme, main']);
+      await w.submitFromTop();
+      expect(s.document.get(['routes', 0, 'upstreams']), ['acme', 'main']);
+      // Add a route, and set the default upstream ('d').
+      await w.press(['a', '/m/', Keys.down, 'main']);
+      await w.submitFromTop();
+      expect(s.document.get(['routes', 1, 'prefix']), '/m/');
+      await w.press(['d', 'main']);
+      await w.submitFromTop();
+      expect(s.document.get(['default_upstream']), 'main');
+      await w.press([#esc]);
+
+      // Rename "main": the route list, the single route and the default.
+      await w.press([Keys.up, Keys.enter, Keys.down, Keys.enter]);
+      await w.press([for (var i = 0; i < 4; i++) Keys.backspace, 'hosted']);
+      await w.submitFromTop();
+      expect(s.document.get(['routes', 0, 'upstreams']), ['acme', 'hosted']);
+      expect(s.document.get(['routes', 1, 'upstream']), 'hosted');
+      expect(s.document.get(['default_upstream']), 'hosted');
+      // Remove "acme": dropped from the list route, which keeps "hosted".
+      await w.press([Keys.up, 'x', 'y']);
+      expect(s.document.get(['routes', 0, 'upstreams']), ['hosted']);
+      await w.press([#esc]);
+
+      // Rename the git source: nothing uses it now but the check runs.
+      await w.press([Keys.down, Keys.down, Keys.enter, Keys.enter]);
+      await w.press([Keys.backspace, Keys.backspace, 'github']);
+      await w.submitFromTop();
+      expect(s.document.get(['git', 'sources', 0, 'id']), 'github');
+      await w.press([#esc]);
+
+      // Client auth: the inline token is shown and kept; 'r' sets required.
+      await w.press([Keys.up, Keys.up, Keys.up, Keys.enter]);
+      expect(w.screen, contains('inline token'));
+      await w.press([Keys.enter]);
+      expect(w.screen, contains('inline (keep)'));
+      await w.submitFromTop();
+      expect(
+        s.document.get(['auth', 'tokens', 0, 'token']),
+        'inline-token-0123456789',
+      );
+      await w.press(['r', Keys.right, Keys.right]); // (default) → false
+      await w.submitFromTop();
+      expect(s.document.get(['auth', 'required']), false);
+      await w.press(['A']);
+      expect(w.screen, contains('Advanced fields shown'));
+      await w.press([#esc]);
+      // The menu summaries, then Review & save and Quit from the menu.
+      expect(w.screen, contains('not required'));
+      await w.press([Keys.end, Keys.up, Keys.enter]); // Review & save
+      expect(w.screen, contains('Review'));
+      await w.press([Keys.enter, 'n', Keys.end, Keys.enter, 'y']); // Quit
+      await w.done;
+      expect(w.app.saved, isFalse);
+    });
+
+    test('form errors in token and package forms', () async {
+      final s = session(text)..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
+      await w.press(['x']);
+      await w.submitFromTop(); // source none
+      expect(w.screen, contains('A client token needs a source.'));
+      await w.press([Keys.home, Keys.down, Keys.right, Keys.right]); // file
+      await w.submitFromTop();
+      expect(w.screen, contains('enter the token file path'));
+      // From "file", one step on is "generate → env var".
+      await w.press([Keys.home, Keys.down, Keys.right]);
+      await w.press([Keys.down, 'bad name']);
+      await w.submitFromTop();
+      expect(w.screen, contains('"bad name" is not a valid'));
+      await w.press([Keys.home, Keys.end, Keys.up, Keys.up]); // upstreams
+      await w.press([#esc, #esc]);
+      // A package without a repository.
+      await w.press([Keys.down, Keys.enter, 'p', 'a', 'tools']);
+      await w.submitFromTop();
+      expect(w.screen, contains('Repository is required'));
+      await w.press([#esc, #esc, #esc, 'q', 'y']);
+      await w.done;
+    });
+
+    test('declining the token offer walks on; public_url exposes', () async {
+      final w = await Wizard.start(session(null));
+      await w.press([Keys.down, Keys.down, 'https://relay.example/']);
+      await w.submitFromTop();
+      expect(w.screen, contains('public_url https://relay.example/'));
+      await w.press(['n']);
+      expect(w.screen, contains('Directory:')); // Cache, the next section
+      await w.escape();
+      // Reachable without a client token: an error, not a warning, as the
+      // relay would refuse to start.
+      await w.press(['s']);
+      expect(w.screen, contains('Problems'));
+      expect(w.screen, contains('makes this relay reachable by others'));
+      await w.press([Keys.enter, 'q', 'y']);
+      await w.done;
+    });
+
+    test('the app: Ctrl-Q, resizing and the end of input', () async {
+      final s = session(text)..isNew = false;
+      final w = await Wizard.start(s);
+      w.term.resize(100, 20);
+      await pump();
+      expect(w.screen.split('\n'), hasLength(20));
+      await w.press([Keys.enter]); // a form is open
+      expect(w.view.hasOverlay, isTrue);
+      await w.press([Keys.ctrl('q')]); // nothing changed: quits
+      await w.done;
+
+      final again = await Wizard.start(session(text)..isNew = false);
+      await again.term.closeInput();
+      await again.done;
     });
   });
 

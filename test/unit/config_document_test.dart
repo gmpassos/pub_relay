@@ -111,6 +111,44 @@ upstreams:
       expect(comments.text, contains('server:\n  port: 9000'));
     });
 
+    test('a refused edit is retried by rewriting an enclosing node', () {
+      final doc = ConfigDocument('''
+upstreams:
+  - id: a
+    url: https://a.example/
+  - id: b
+    url: https://b.example/
+''');
+      // set: a missing parent is built in the rewritten node.
+      doc.debugRefusedEdits = 1;
+      doc.set(['upstreams', 0, 'auth', 'mode'], 'token');
+      expect(doc.get(['upstreams', 0, 'auth', 'mode']), 'token');
+      // remove: a map key, and a list item.
+      doc.debugRefusedEdits = 1;
+      doc.remove(['upstreams', 0, 'url']);
+      expect(doc.get(['upstreams', 0, 'url']), isNull);
+      doc.debugRefusedEdits = 1;
+      doc.remove(['upstreams', 1]);
+      expect(doc.listAt(['upstreams']), hasLength(1));
+      // append to a list.
+      doc.debugRefusedEdits = 1;
+      doc.append(['upstreams'], {'id': 'c', 'url': 'https://c.example/'});
+      expect(doc.get(['upstreams', 1, 'id']), 'c');
+      // A nested list item, rewritten from a higher ancestor.
+      doc
+        ..debugRefusedEdits = 1
+        ..debugRefusedRewrites = 1;
+      doc.set(['upstreams', 1, 'url'], 'https://c2.example/');
+      expect(doc.get(['upstreams', 1, 'url']), 'https://c2.example/');
+      // Every rewrite refused: the edit fails, and the text is unchanged.
+      final before = doc.text;
+      doc
+        ..debugRefusedEdits = 1
+        ..debugRefusedRewrites = 99;
+      expect(() => doc.set(['upstreams', 0, 'id'], 'z'), throwsStateError);
+      expect(doc.text, before);
+    });
+
     test('set at the root replaces the document', () {
       final doc = ConfigDocument(commented)..set(const [], {'logging': {}});
       expect(doc.get(['server']), isNull);

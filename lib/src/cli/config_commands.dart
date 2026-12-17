@@ -281,19 +281,26 @@ class _ConfigInitCommand extends Command<int> {
     );
     // Checked before anything is written: a bad --upstream id or URL is
     // reported now, not when the relay starts.
-    final validation = ConfigDocument(text).validate(
-      baseDirectory: p.dirname(p.absolute(path)),
-      environment: context.environment,
-    );
-    if (!validation.isValid) {
-      context.err.writeln(ConfigException(validation.problems));
+    // Only the file's structure is checked: a starter for a relay others
+    // can reach has no client token yet, which is said below (the wizard
+    // or the editor adds one).
+    final RelayConfig config;
+    try {
+      config = parseRelayConfig(
+        text,
+        baseDirectory: p.dirname(p.absolute(path)),
+        environment: context.environment,
+        resolveSecrets: false,
+      );
+    } on ConfigException catch (e) {
+      context.err.writeln(e);
       return ExitCodes.config;
     }
     final backup = saveConfigFile(path, text);
     context.out.writeln(
       'Wrote $path${backup == null ? '' : ' (previous file: $backup)'}',
     );
-    if (validation.config case final config? when !config.server.localOnly) {
+    if (!config.server.localOnly) {
       context.out.writeln(
         'This relay is reachable by others, so clients need a token: add '
         'auth.tokens (`pub_relay config wizard`), or it will not start.',

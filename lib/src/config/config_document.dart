@@ -1,6 +1,7 @@
 /// An editable YAML configuration that keeps its comments and layout.
 library;
 
+import 'package:meta/meta.dart' show visibleForTesting;
 import 'package:yaml/yaml.dart';
 import 'package:yaml_edit/yaml_edit.dart';
 
@@ -149,6 +150,16 @@ class ConfigDocument {
     );
   }
 
+  /// How many of the next direct edits to refuse, as yaml_edit sometimes
+  /// does, so tests can reach the rewrite fallback of [_edit].
+  @visibleForTesting
+  int debugRefusedEdits = 0;
+
+  /// How many of the next fallback rewrites to refuse (see
+  /// [debugRefusedEdits]).
+  @visibleForTesting
+  int debugRefusedRewrites = 0;
+
   /// Applies an edit at [path] with [direct], keeping comments.
   ///
   /// yaml_edit refuses some edits it cannot lay out (e.g. adding a key to a
@@ -166,12 +177,20 @@ class ConfigDocument {
   ) {
     final before = text;
     try {
+      if (debugRefusedEdits > 0) {
+        debugRefusedEdits--;
+        throw StateError('edit refused (test)');
+      }
       direct(_editor);
       return;
     } on Object {
       _editor = YamlEditor(before);
     }
     for (var depth = path.length - 1; depth >= 0; depth--) {
+      if (debugRefusedRewrites > 0) {
+        debugRefusedRewrites--;
+        continue;
+      }
       final ancestor = path.sublist(0, depth);
       try {
         _editor.update(ancestor, rebuilt(ancestor));
@@ -267,10 +286,19 @@ class ConfigDocument {
         defaultCacheDirectory: defaultCacheDirectory,
       );
     } on ConfigException catch (e) {
+      // Only a token that could not be read is a warning (it may be set up
+      // on the machine later). Anything else found only on this pass is an
+      // error in the file: e.g. a reachable relay without client tokens,
+      // which is checked only when tokens are read.
+      final warnings = e.problems.where(_isTokenReadProblem).toList();
+      final problems = [
+        for (final p in e.problems)
+          if (!_isTokenReadProblem(p)) p,
+      ];
       return ConfigValidation(
-        problems: const [],
-        warnings: e.problems,
-        config: config,
+        problems: problems,
+        warnings: warnings,
+        config: problems.isEmpty ? config : null,
       );
     }
     return ConfigValidation(
@@ -279,6 +307,15 @@ class ConfigDocument {
       config: config,
     );
   }
+
+  /// Whether loader [problem] says a token could not be read on this
+  /// machine (a variable not set, a file missing or empty, no stored login)
+  /// rather than that the file is wrong. Those are the only problems the
+  /// second, token-reading pass of [validate] adds about tokens.
+  static bool _isTokenReadProblem(String problem) =>
+      problem.contains('.token_env: environment variable') ||
+      problem.contains('.token_file: ') ||
+      problem.contains('.token_from: ');
 
   /// [node] as plain Dart values, with string map keys.
   static Object? _plain(Object? node) {

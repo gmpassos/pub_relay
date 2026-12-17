@@ -547,7 +547,7 @@ class DashboardApp {
       try {
         _wizard = ConfigWizardView(_backend.openConfig(), theme: theme);
       } on Object catch (e) {
-        _setMessage('$e', isError: true);
+        _setMessage(_errorText(e), isError: true);
       }
     } else if (_isChar(key, 'e')) {
       var code = 0;
@@ -556,7 +556,7 @@ class DashboardApp {
         try {
           code = await _backend.editConfig();
         } on Object catch (e) {
-          failure = '$e';
+          failure = _errorText(e);
         }
       });
       await _reload(DashboardTab.config);
@@ -883,6 +883,10 @@ class DashboardApp {
   }
 
   static int _int(Object? value) => value is num ? value.toInt() : 0;
+
+  /// [e] as a message: a [StateError]'s text without its "Bad state:"
+  /// prefix (the backend reports user-facing problems that way).
+  static String _errorText(Object e) => e is StateError ? e.message : '$e';
 
   static String _percent(Object? ratio) =>
       ratio is num ? '${(ratio * 100).toStringAsFixed(1)}%' : '–';

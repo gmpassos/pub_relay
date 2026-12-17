@@ -394,6 +394,13 @@ server:
               '{"total_requests":7,"cache_hits":1,"cache_misses":1,'
               '"cache_hit_ratio":0.5,"upstreams":{}}',
             );
+          // Broken relays, chosen by the token the dashboard sends.
+          case '/-/stats'
+              when request.headers.value('authorization') == 'Bearer boom':
+            response.statusCode = 500;
+          case '/-/stats'
+              when request.headers.value('authorization') == 'Bearer junk':
+            response.write('not json');
           default:
             response.statusCode = 401;
         }
@@ -477,10 +484,128 @@ server:
       expect((await running.timeout(const Duration(seconds: 5))).$1, 0);
     });
 
-    test('rejects a bad interval', () async {
-      final (code, _, err) = await run(['dashboard', '--interval', 'soon']);
+    test('rejects a bad interval or timeout', () async {
+      var (code, _, err) = await run(['dashboard', '--interval', 'soon']);
       expect(code, ExitCodes.usage);
       expect(err, contains('--interval'));
+      (code, _, err) = await run(['dashboard', '--timeout', 'soon']);
+      expect(code, ExitCodes.usage);
+      expect(err, contains('--timeout'));
+    });
+
+    /// Runs the dashboard on a fake terminal, sends [keys] (strings typed,
+    /// lists raw) with a short pause after each, and returns each frame seen
+    /// after a key, then quits.
+    Future<List<String>> drive(
+      List<String> args,
+      List<Object> keys, {
+      Future<int> Function(List<String> argv)? editor,
+    }) async {
+      // Wide, so long messages (with temp paths) fit on the status line.
+      final term = FakeTerminal(cols: 240, rows: 30);
+      final running = run(
+        ['dashboard', '--interval', '0', ...args],
+        terminal: term,
+        editor: editor,
+      );
+      final frames = <String>[];
+      Future<void> settle() async {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await pump(40);
+      }
+
+      await settle();
+      frames.add(frameText(term.lastFrame));
+      for (final key in keys) {
+        key is String ? term.sendKeys(key) : term.send(key as List<int>);
+        await settle();
+        frames.add(frameText(term.lastFrame));
+      }
+      term.send(Keys.ctrl('q'));
+      final (code, _, err) = await running.timeout(const Duration(seconds: 5));
+      expect(code, 0, reason: err);
+      return frames;
+    }
+
+    test('a relay that is down, or answers stats badly', () async {
+      final closed = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = closed.port;
+      await closed.close();
+      var frames = await drive(['--url', 'http://127.0.0.1:$port/'], []);
+      expect(frames.last, contains('not reachable'));
+
+      final url = 'http://127.0.0.1:${relay.port}/';
+      frames = await drive(['--url', url, '--token', 'boom'], []);
+      expect(frames.last, contains('HTTP 500'));
+      frames = await drive(['--url', url, '--token', 'junk'], []);
+      expect(frames.last, contains('FormatException'));
+    });
+
+    test('a config that cannot be read', () async {
+      File(defaultConfig()).writeAsStringSync('a: [\n');
+      final frames = await drive([], ['2', '4', 'w']);
+      expect(frames[1], contains('YAML syntax error')); // Cache tab
+      expect(frames[2], contains('Check failed'));
+      expect(frames[3], contains('not valid YAML'));
+    });
+
+    test('archives, the service log and the editor', () async {
+      File(
+        defaultConfig(),
+      ).writeAsStringSync('server:\n  port: ${relay.port}\n');
+      File(
+          p.join(
+            home.path,
+            'cache',
+            'pub-dev',
+            'archives',
+            'foo',
+            '1.0.0.tar.gz',
+          ),
+        )
+        ..createSync(recursive: true)
+        ..writeAsBytesSync([1, 2, 3]);
+      File(p.join(home.path, 'logs', 'pub_relay.log'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('first log line\nlast log line\n');
+      var edited = 0;
+      final frames = await drive(
+        [],
+        ['2', Keys.enter, '3', 'l', Keys.enter, '4', 'e'],
+        editor: (argv) async {
+          edited++;
+          return 0;
+        },
+      );
+      expect(frames[2], contains('pub-dev: 1 archive(s)'));
+      expect(frames[2], contains('foo'));
+      expect(frames[4], contains('last log line'));
+      expect(frames[7], contains('Edited.'));
+      expect(edited, 1);
+
+      final failing = await drive(
+        [],
+        ['4', 'e'],
+        editor: (argv) =>
+            throw ProcessException(argv.first, const [], 'not found'),
+      );
+      expect(failing.last, contains('cannot run'));
+    });
+
+    test('every config subcommand and the dashboard have help', () async {
+      for (final args in [
+        ['config', 'path', '--help'],
+        ['config', 'check', '--help'],
+        ['config', 'show', '--help'],
+        ['config', 'init', '--help'],
+        ['config', 'edit', '--help'],
+        ['config', 'wizard', '--help'],
+        ['dashboard', '--help'],
+      ]) {
+        // The usage text goes to print(), not the captured output.
+        final (code, _, _) = await run(args);
+        expect(code, 0, reason: '$args');
+      }
     });
   });
 }
