@@ -503,8 +503,10 @@ server:
     }) async {
       // Wide, so long messages (with temp paths) fit on the status line.
       final term = FakeTerminal(cols: 240, rows: 30);
+      // A short --timeout: on Windows a connection to a closed port takes
+      // seconds to be refused.
       final running = run(
-        ['dashboard', '--interval', '0', ...args],
+        ['dashboard', '--interval', '0', '--timeout', '1s', ...args],
         terminal: term,
         editor: editor,
       );
@@ -514,6 +516,10 @@ server:
         await pump(40);
       }
 
+      // The first frame comes once the Relay tab has loaded.
+      for (var i = 0; i < 100 && term.lastFrame == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
       await settle();
       frames.add(frameText(term.lastFrame));
       for (final key in keys) {
@@ -522,7 +528,7 @@ server:
         frames.add(frameText(term.lastFrame));
       }
       term.send(Keys.ctrl('q'));
-      final (code, _, err) = await running.timeout(const Duration(seconds: 5));
+      final (code, _, err) = await running.timeout(const Duration(seconds: 20));
       expect(code, 0, reason: err);
       return frames;
     }
@@ -543,7 +549,11 @@ server:
 
     test('a config that cannot be read', () async {
       File(defaultConfig()).writeAsStringSync('a: [\n');
-      final frames = await drive([], ['2', '4', 'w']);
+      // --url: the unreadable config names no relay to watch.
+      final frames = await drive(
+        ['--url', 'http://127.0.0.1:${relay.port}/'],
+        ['2', '4', 'w'],
+      );
       expect(frames[1], contains('YAML syntax error')); // Cache tab
       expect(frames[2], contains('Check failed'));
       expect(frames[3], contains('not valid YAML'));
