@@ -423,6 +423,45 @@ auth:
       );
     });
 
+    test('the warning names where the relay is reached', () async {
+      for (final (server, reach) in [
+        ('host: relay.lan', 'http://relay.lan:8080/'),
+        (
+          'public_url: https://pub-relay.example.com',
+          'https://pub-relay.example.com/',
+        ),
+      ]) {
+        final config = writeConfig('''
+server:
+  $server
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+auth:
+  required: false
+  tokens:
+    - name: dev
+      token_env: DEV_TOKEN
+security:
+  allowed_networks: [10.0.0.0/8]
+''');
+        final (code, out, err) = await run(
+          ['check-config', '-c', config.path],
+          environment: {'DEV_TOKEN': 'a-dev-token-0123456789'},
+        );
+        expect(code, 0, reason: err);
+        // Tokens listed but optional: still open to whoever reaches it.
+        expect(
+          out,
+          contains(
+            'Client auth: optional, 1 token(s); NONE: anyone who can reach '
+            '$reach can use it, networks 10.0.0.0/8',
+          ),
+        );
+      }
+    });
+
     test(
       'a reachable relay with a token refuses requests without it',
       () async {

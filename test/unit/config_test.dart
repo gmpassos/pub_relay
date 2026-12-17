@@ -224,6 +224,21 @@ auth:
       expect(config.security.authRequired, isFalse);
     });
 
+    test('isLoopbackHost', () {
+      for (final host in [
+        '127.0.0.1',
+        '127.9.9.9',
+        '::1',
+        '[::1]',
+        'LOCALHOST',
+      ]) {
+        expect(isLoopbackHost(host), isTrue, reason: host);
+      }
+      for (final host in ['0.0.0.0', '::', '10.0.0.1', '[::]', 'relay.lan']) {
+        expect(isLoopbackHost(host), isFalse, reason: host);
+      }
+    });
+
     test('local-only relays stay open without tokens', () {
       for (final server in [
         'host: 127.0.0.1',
