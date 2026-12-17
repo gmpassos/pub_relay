@@ -1,7 +1,7 @@
 # pub_relay configuration example: pub.dev as the default repository, a
 # OnePub organization and a private hosted repository side by side.
 #
-# Validate it with:   dart run pub_relay check-config -c example/pub_relay.yaml
+# Validate it with:   dart run pub_relay config check -c example/pub_relay.yaml
 # Run it with:        dart run pub_relay serve -c example/pub_relay.yaml
 #
 # Default location: copy it to ~/.pub_relay/pub_relay.yaml

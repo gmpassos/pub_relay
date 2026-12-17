@@ -8,7 +8,8 @@ import 'package:dart_service_manager/dart_service_manager.dart' as svc;
 import 'package:omnytui/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:pub_relay/src/cli/cli.dart';
-import 'package:pub_relay/src/util/user_home.dart' show pubRelayHomeEnvVar;
+import 'package:pub_relay/src/util/user_home.dart'
+    show pubRelayHome, pubRelayHomeEnvVar;
 import 'package:test/test.dart';
 
 import '../support/fake_service_manager.dart';
@@ -212,15 +213,24 @@ auth:
       expect(yamlErr, contains('must be lowercase'));
     });
 
-    test('needs somewhere to write', () async {
-      // No home (no HOME, USERPROFILE or PUB_RELAY_HOME) and no --config.
-      final (code, _, err) = await run([
-        'config',
-        'init',
-      ], environment: const {});
-      expect(code, ExitCodes.config);
-      expect(err, contains('No configuration file'));
-    });
+    test(
+      'needs somewhere to write',
+      () async {
+        // No home (no HOME, USERPROFILE or PUB_RELAY_HOME) and no --config.
+        final (code, _, err) = await run([
+          'config',
+          'init',
+        ], environment: const {});
+        expect(code, ExitCodes.config);
+        expect(err, contains('No configuration file'));
+      },
+      // On Linux the home is also found in /etc/passwd, so an empty
+      // environment still has one, and init would write the real
+      // ~/.pub_relay/pub_relay.yaml: run only where none can be found.
+      skip: pubRelayHome(environment: const {}) != null
+          ? 'this machine has a home without HOME (/etc/passwd)'
+          : false,
+    );
   });
 
   group('config edit', () {

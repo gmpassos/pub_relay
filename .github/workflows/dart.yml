@@ -107,7 +107,7 @@ jobs:
           GITHUB_TOKEN=dummy \
           PUB_RELAY_CI_TOKEN=ci-token-0123456789abcdef \
           PUB_RELAY_ADMIN_TOKEN=admin-token-0123456789abcdef \
-            ./pub_relay check-config -c example/pub_relay.yaml
+            ./pub_relay config check -c example/pub_relay.yaml
       - name: Serve and check health
         run: |
           ./pub_relay serve --host 127.0.0.1 --port 8080 --cache-dir "$RUNNER_TEMP/cache" &
