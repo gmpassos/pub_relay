@@ -109,6 +109,11 @@ See the [API Documentation][api_doc] for embedding the relay
 - **One-step CI setup.** `pub_relay setup-client` configures pub tokens, git
   `insteadOf` rules and a credential helper that reads the token from the
   environment. The token is never written to disk.
+- **Runs as a service.** `pub_relay service install` installs the relay as a
+  systemd, launchd or Windows Task Scheduler service that starts at boot or
+  login and restarts on failure. Its secrets go to a private
+  `pub_relay.env`, never into the service definition. `pub_relay update`
+  upgrades the relay and refreshes the service in one step.
 - **Observable.**
   - `/-/health`, `/-/stats` (JSON) and `/-/metrics` (Prometheus).
   - Hit ratio, bandwidth saved, upstream latency, failures and cache size,
@@ -151,8 +156,9 @@ lib/
     ├── cache/              # BlobStore (filesystem), metadata and archive caches
     ├── git/                # git runner, mirrors, smart-HTTP, git views, archive builder
     ├── stats/              # counters, latency histograms, Prometheus format
-    ├── cli/                # serve, check-config, stats, health, setup-client
-    └── util/               # in-flight dedup, semaphore, redactor, IP networks, home dir
+    ├── cli/                # serve, check-config, stats, health, setup-client, service, update
+    ├── update/             # installation detection, latest version, service targets
+    └── util/               # in-flight dedup, semaphore, redactor, IP networks, home dir, env file
 ```
 
 ## Contents
@@ -161,6 +167,8 @@ lib/
 - [Configuration examples](#configuration-examples)
 - [Installation](#installation)
 - [Running the server](#running-the-server)
+- [Run as a service](#run-as-a-service)
+- [Update](#update)
 - [Configuring Dart and Flutter clients](#configuring-dart-and-flutter-clients)
 - [`PUB_HOSTED_URL` vs explicit `hosted:` dependencies](#pub_hosted_url-vs-explicit-hosted-dependencies)
 - [Multiple repositories and OnePub](#multiple-repositories-and-onepub)
@@ -541,6 +549,8 @@ pub_relay serve [options]          (also the default: `pub_relay [options]`)
     --cache-dir=<path>    Cache directory (overrides cache.directory).
     --public-url=<url>    URL clients use to reach the relay (overrides server.public_url).
     --log-level=<level>   all, debug, info, warning, error, off.
+    --log-file=<path>     Append the banner and logs to this file instead of
+                          stdout/stderr (rotated to <path>.1 past 10 MiB).
 ```
 
 ### Where the configuration and cache live
@@ -586,12 +596,37 @@ A typical server setup:
 ```text
 ~/.pub_relay/
 ├── pub_relay.yaml      # configuration
+├── pub_relay.env       # secrets for token_env (chmod 600), optional
 ├── secrets/            # token_file targets (chmod 700)
 └── cache/              # created automatically
 ```
 
 The startup banner and `check-config` both print which configuration was
 used (`Config: ~/.pub_relay/pub_relay.yaml (default location)`).
+
+### Secrets in `pub_relay.env`
+
+At startup every command reads `<pub_relay home>/pub_relay.env`, when it
+exists, and adds its variables to the environment. This is how a relay that
+inherits no shell environment, such as an OS service, gets the secrets that
+`token_env:` names.
+
+```sh
+# ~/.pub_relay/pub_relay.env (chmod 600)
+ONEPUB_TOKEN=…
+export GITHUB_TOKEN="…"
+```
+
+- The format is one `NAME=value` per line. An `export ` prefix and one pair
+  of surrounding quotes are allowed.
+- Lines starting with `#` are comments. Nothing else is interpreted: no
+  `$VAR` expansion and no inline comments, so a token may contain any
+  character.
+- A variable set in the real environment wins over the file.
+- Only variable names are ever printed (by the banner, `check-config` and
+  `service info`). A malformed line is reported by its line number only.
+- `pub_relay service install --env NAME` writes the file for you (see
+  [Run as a service](#run-as-a-service)).
 
 Other commands:
 
@@ -621,6 +656,133 @@ Point clients at it with:
 
 It stops gracefully on Ctrl+C or `SIGTERM`: requests already in progress
 finish first.
+
+## Run as a service
+
+Install the relay as a native OS service so that it starts at boot or login
+and is restarted on failure. That is systemd on Linux, launchd on macOS, and
+Task Scheduler on Windows. This wraps
+[`dart_service_manager`](https://pub.dev/packages/dart_service_manager).
+`service install` takes the same options as `serve`, and records them in the
+service.
+
+```sh
+# Install and start it, for the current user (no elevated privileges):
+pub_relay service install --port 8080
+
+# With secrets: copy $ONEPUB_TOKEN into the service's pub_relay.env.
+pub_relay service install -c ~/relay/pub_relay.yaml --env ONEPUB_TOKEN
+
+# Machine-wide, starting at boot (home /var/lib/pub_relay). sudo clears the
+# environment, so keep the variables --env reads:
+sudo --preserve-env=ONEPUB_TOKEN pub_relay service install --system \
+  -c /etc/pub_relay.yaml --env ONEPUB_TOKEN
+
+# See what would be installed, without touching the system:
+pub_relay service install --port 8080 --dry-run
+
+# Lifecycle:
+pub_relay service status
+pub_relay service info          # options, command, env file names, definition
+pub_relay service stop
+pub_relay service start
+pub_relay service restart
+pub_relay service reinstall     # onto this pub_relay, e.g. after an upgrade
+pub_relay service reconfigure --port 9090   # other options are kept
+pub_relay service uninstall
+```
+
+- **Checked before installing.** The configuration is resolved and validated
+  against what the service will see:
+  - its home directory
+  - the variables in its `pub_relay.env`
+  - the `--env` captures
+
+  Your shell's other variables are not visible to a service. A `token_env`
+  that only your shell sets therefore fails at install time, with a hint to
+  add `--env NAME`.
+- **Paths are recorded as absolute paths.** The configuration file that was
+  found (`--config`, `$PUB_RELAY_CONFIG`, `./pub_relay.yaml` or the home
+  one) is written into the service command as an absolute `--config`, and so
+  is `--cache-dir`. A service runs from a working directory of the service
+  manager's choosing.
+- **Secrets stay out of the definition.**
+  - The service definition (the plist, unit or task) carries only
+    `PUB_RELAY_HOME`.
+  - `--env NAME` copies the variable's current value into
+    `<home>/pub_relay.env`, which only its owner can read. On POSIX that is
+    mode 600. On Windows the inherited access rules are removed, leaving the
+    owner, SYSTEM and Administrators. The value is never passed on the
+    command line.
+  - `uninstall` keeps that file and tells you where it is.
+- **Scope.**
+  - By default it is installed for the current user, with your pub_relay
+    home.
+  - `--system` installs it machine-wide, which needs `sudo` or
+    Administrator. Its home is then `/var/lib/pub_relay`
+    (`%ProgramData%\pub_relay` on Windows).
+  - `--data-dir` picks another home in either scope.
+- **Health.** After starting, `install` waits up to 15 seconds (`--wait`)
+  for `/-/health` to report `ok`. A slow start is a warning, not an error.
+- **Changing options.**
+  - `service reconfigure [options]` changes only the options you give and
+    keeps the recorded ones, along with the service's scope and home. A
+    running service is restarted with them; a stopped one stays stopped.
+  - `service reinstall [options]` does the same and also re-points the
+    service at the running `pub_relay` executable. With `--env NAME` it
+    stores the secret and keeps everything else.
+  - `service install --force [options]` removes the installed service and
+    installs a new one from the options given. This is also how a service
+    moves between user and system scope; `reconfigure` and `reinstall`
+    refuse to change the scope.
+- **A system service is managed with sudo.** It is recorded in root's
+  service registry, so run the `service` commands with `sudo` for it.
+  Without sudo they say so, rather than reporting it as not installed.
+- **Logs.**
+  - On Linux they go to the journal (`journalctl --user -u
+    dart_pub_relay_relay`, or without `--user` for a system service).
+  - On macOS launchd keeps no output, so the service writes
+    `<home>/logs/pub_relay.log` (`serve --log-file`). That includes a
+    configuration that keeps it from starting.
+  - On Windows the Task Scheduler backend writes its own log.
+  - `service info` shows where the logs are.
+- **Windows runs a private copy.** Windows locks the program a task runs,
+  and with `dart pub global activate` that is a pub cache snapshot.
+  `service install` therefore copies the runtime under the service
+  manager's directory, so `dart pub global activate` can still upgrade
+  pub_relay. `service reinstall` (or `pub_relay update`) then moves the
+  service to the new version.
+
+## Update
+
+```sh
+pub_relay update            # the latest version, and the service
+pub_relay update --check    # only report what is installed and what is new
+pub_relay update --to 1.1.0
+pub_relay update --dry-run  # print what would run
+```
+
+`update` works out how pub_relay was installed, then updates it the same
+way:
+- the tool: `dart pub global activate` or `dart install`
+- the source: pub.dev, another hosted repository, git or a local path
+
+It then refreshes the installed service, so the service runs the new
+version. A service that was running is restarted; a stopped one stays
+stopped.
+
+- **A system service needs administrator rights.** Unless `update` already
+  runs as root or Administrator, it asks for them: `sudo` on Linux and
+  macOS, the UAC prompt on Windows.
+  - With `--no-elevate`, or where it cannot ask (no terminal), it prints the
+    command to run as administrator instead.
+  - Do not run `sudo pub_relay update` yourself: that would update your
+    installation as root.
+- **`--no-service`** updates only the CLI. It prints how to refresh the
+  service later (`pub_relay service reinstall`).
+- **Not every copy can update itself.** A pub_relay run from a source
+  checkout (`dart run`) or compiled by hand is not an installation `update`
+  can change. It says so and changes nothing.
 
 ## Configuring Dart and Flutter clients
 
@@ -1075,6 +1237,9 @@ checked there.
   may connect. `X-Forwarded-For` is honoured only with `trust_proxy_headers`.
 - **No secrets in the file.** Plaintext secrets in the configuration file are
   refused unless you explicitly allow them. Use `token_env` or `token_file`.
+  For a service, keep `token_env` values in the private
+  [`pub_relay.env`](#secrets-in-pub_relayenv) rather than in the service
+  definition.
 
 ## GitHub Actions and other CI
 
@@ -1404,6 +1569,9 @@ The `1.0.0` release covers:
 - mirroring git repositories
 - git-backed hosted packages
 - one-step CI setup
+
+The `1.1.0` release adds running the relay as an OS service, the
+`pub_relay.env` secrets file and `pub_relay update`.
 
 Planned:
 - object-storage cache backends (S3 / GCS) behind the existing `BlobStore`

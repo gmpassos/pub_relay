@@ -1,3 +1,38 @@
+## 1.1.0
+
+### Added
+
+- **Run as a service:** `pub_relay service install` installs the relay as an
+  OS service: systemd on Linux, launchd on macOS, Task Scheduler on Windows.
+  It starts at boot or login and restarts on failure.
+  - It takes the same options as `serve`. The configuration file and paths
+    are recorded as absolute paths.
+  - The configuration is checked against what the service will see before
+    anything is installed.
+  - After starting, it waits for the relay to report healthy.
+  - `--system` installs machine-wide, with its home in `/var/lib/pub_relay`.
+  - `--dry-run` prints the service definition without installing.
+  - Lifecycle commands: `reinstall`, `reconfigure`, `uninstall`, `start`,
+    `stop`, `restart`, `status` and `info`.
+  - `reconfigure` and `reinstall` change only the options given. They keep
+    the recorded ones and the service's scope and home.
+- **Env file:** variables in `pub_relay.env`, in the pub_relay home
+  directory, are loaded at startup. A real environment variable wins over
+  the file.
+  - This is how a service gets the secrets named by `token_env:`.
+  - `service install --env NAME` copies a variable's current value into the
+    file, which only its owner can read: mode 600 on POSIX, and on Windows
+    no inherited access. Secrets never go into the service definition.
+  - Only variable names are ever printed.
+- **`pub_relay update`:** updates pub_relay the way it was installed
+  (`dart pub global activate` or `dart install`, from the same source), then
+  refreshes the installed service.
+  - A system service is refreshed with `sudo` or the Windows UAC prompt.
+  - `--check` only reports what is available.
+- **`serve --log-file`:** appends the startup banner and the logs to a file.
+  The file is rotated at startup once it is over 10 MiB. `service install`
+  sets it on macOS, where launchd discards a service's output.
+
 ## 1.0.1
 
 ### Fixed

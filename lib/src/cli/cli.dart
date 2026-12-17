@@ -10,6 +10,7 @@ import 'dart:io';
 
 import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
+import 'package:dart_service_manager/dart_service_manager.dart' as svc;
 import 'package:logging/logging.dart';
 import 'package:path/path.dart' as p;
 
@@ -17,9 +18,16 @@ import '../config/config_loader.dart';
 import '../config/relay_config.dart';
 import '../config/units.dart';
 import '../server/relay_server.dart';
+import '../update/installation.dart';
+import '../update/latest_version.dart';
+import '../update/service_targets.dart';
+import '../util/env_file.dart';
 import '../util/redactor.dart';
 import '../util/user_home.dart';
 import '../version.dart';
+
+part 'service_commands.dart';
+part 'update_command.dart';
 
 /// Exit codes (BSD `sysexits` where one fits).
 abstract final class ExitCodes {
@@ -39,12 +47,60 @@ const String urlEnvVar = 'PUB_RELAY_URL';
 /// Environment variable with the token for `stats`.
 const String tokenEnvVar = 'PUB_RELAY_TOKEN';
 
+/// Creates the service manager the `service` and `update` commands use;
+/// [verbose] turns on its debug logging.
+typedef ServiceManagerFactory =
+    svc.DartServiceManager Function({required bool verbose});
+
+/// Finds how the running pub_relay was installed (see [detectInstallation]).
+typedef InstallationDetector = Installation? Function();
+
+/// Looks up the newest version of [package] at [source] (see
+/// [latestHostedVersion]).
+typedef LatestVersionLookup =
+    Future<String?> Function(String package, HostedSource source);
+
+/// The process-level operations of `pub_relay update`: running the
+/// installer and the new binary, and asking about privileges and the
+/// terminal. Tests replace them so that no real installer or `sudo` runs.
+class UpdateProcesses {
+  /// Runs a command attached to this terminal; returns its exit code.
+  final Future<int> Function(List<String> argv) runInherited;
+
+  /// The version a pub_relay launcher reports, or `null`.
+  final Future<String?> Function(List<String> launcher) versionOf;
+
+  /// Whether this process runs as root/Administrator.
+  final Future<bool> Function() isElevated;
+
+  /// Whether stdin is a terminal, so a prompt can be answered.
+  final bool Function() hasTerminal;
+
+  const UpdateProcesses({
+    this.runInherited = _runInherited,
+    this.versionOf = _versionOf,
+    this.isElevated = _isElevated,
+    this.hasTerminal = _stdinHasTerminal,
+  });
+}
+
+/// Whether stdin is a terminal (the default [UpdateProcesses.hasTerminal]).
+bool _stdinHasTerminal() => stdin.hasTerminal;
+
 /// Runs the CLI with [args] and returns the exit code.
 ///
 /// [out] and [err] default to stdout and stderr. [environment] defaults to
-/// [Platform.environment]. [onServerStarted] lets tests reach a server
-/// started by `serve`; [stopSignal] completing stops it (instead of
-/// SIGINT/SIGTERM).
+/// [Platform.environment]; the variables of the env file in the pub_relay
+/// home directory (`pub_relay.env`, see [readEnvFile]) are added under it,
+/// so a variable set in the real environment wins. [onServerStarted] lets
+/// tests reach a server started by `serve`; [stopSignal] completing stops
+/// it (instead of SIGINT/SIGTERM).
+///
+/// [serviceManager], [detectInstall], [latestVersion], [updateProcesses]
+/// and [systemServiceDefined] replace the OS service manager, installation
+/// detection, the pub.dev version lookup, the processes `update` runs and
+/// the check for a system service definition, so tests never touch the
+/// real system or network.
 Future<int> runCli(
   List<String> args, {
   StringSink? out,
@@ -52,13 +108,35 @@ Future<int> runCli(
   Map<String, String>? environment,
   void Function(PubRelayServer server)? onServerStarted,
   Future<void>? stopSignal,
+  ServiceManagerFactory? serviceManager,
+  InstallationDetector? detectInstall,
+  LatestVersionLookup? latestVersion,
+  UpdateProcesses updateProcesses = const UpdateProcesses(),
+  bool Function()? systemServiceDefined,
 }) async {
+  final errSink = err ?? stderr;
+  final baseEnvironment = environment ?? Platform.environment;
+  final envFile = _loadHomeEnvFile(baseEnvironment, errSink);
   final context = _CliContext(
     out: out ?? stdout,
-    err: err ?? stderr,
-    environment: environment ?? Platform.environment,
+    err: errSink,
+    environment: {
+      // The home was already chosen to find this file: a PUB_RELAY_HOME in
+      // it would point every later lookup somewhere else, so it is ignored.
+      for (final MapEntry(:key, :value)
+          in envFile?.values.entries ?? const <MapEntry<String, String>>[])
+        if (key != pubRelayHomeEnvVar) key: value,
+      ...baseEnvironment,
+    },
+    baseEnvironment: baseEnvironment,
+    envFile: envFile,
     onServerStarted: onServerStarted,
     stopSignal: stopSignal,
+    serviceManager: serviceManager ?? _defaultServiceManager,
+    detectInstall: detectInstall ?? detectInstallation,
+    latestVersion: latestVersion ?? latestHostedVersion,
+    updateProcesses: updateProcesses,
+    systemServiceDefined: systemServiceDefined ?? _systemServiceDefined,
   );
   final runner =
       CommandRunner<int>(
@@ -76,7 +154,9 @@ Future<int> runCli(
         ..addCommand(_CheckConfigCommand(context))
         ..addCommand(_StatsCommand(context))
         ..addCommand(_HealthCommand(context))
-        ..addCommand(_SetupClientCommand(context));
+        ..addCommand(_SetupClientCommand(context))
+        ..addCommand(_ServiceCommand(context))
+        ..addCommand(_UpdateCommand(context));
 
   // `pub_relay` alone, or with only options, means `pub_relay serve`.
   var effectiveArgs = args;
@@ -107,17 +187,93 @@ Future<int> runCli(
   }
 }
 
+/// Reads the env file of the pub_relay home that [environment] selects, or
+/// returns `null` when there is none. Malformed lines are reported on [err]
+/// by line number only, since a line may hold a secret.
+EnvFile? _loadHomeEnvFile(Map<String, String> environment, StringSink err) {
+  final home = pubRelayHome(environment: environment);
+  if (home == null) return null;
+  final EnvFile? envFile;
+  try {
+    envFile = readEnvFile(envFilePath(home));
+  } on FileSystemException catch (e) {
+    err.writeln('warning: cannot read ${e.path}: ${e.message}');
+    return null;
+  }
+  final warning = _envFileWarning(envFile);
+  if (warning != null) err.writeln(warning);
+  return envFile;
+}
+
+/// The warning about [envFile]'s malformed lines, or `null` when it has
+/// none. Lines are named by number only, since a line may hold a secret.
+/// Printed by [runCli], and again into `serve --log-file`, where a service
+/// with no visible stderr would otherwise never show it.
+String? _envFileWarning(EnvFile? envFile) =>
+    envFile == null || envFile.malformedLines.isEmpty
+    ? null
+    : 'warning: ${envFile.path}: ignored malformed line(s) '
+          '${envFile.malformedLines.join(', ')} (expected NAME=value)';
+
+/// Whether a system-scope pub_relay service is defined on this machine (its
+/// systemd unit or launchd plist exists). A service installed with `sudo`
+/// is recorded in root's service registry only, so without sudo the
+/// `service` commands find it only this way.
+bool _systemServiceDefined() {
+  final path = systemDefinitionPath();
+  return path != null && File(path).existsSync();
+}
+
+/// The production [ServiceManagerFactory]: the platform's service manager
+/// (systemd, launchd, or Task Scheduler on Windows).
+svc.DartServiceManager _defaultServiceManager({required bool verbose}) =>
+    svc.DartServiceManager.forCurrentPlatform(
+      logger: svc.ConsoleServiceLogger(
+        minLevel: verbose ? svc.LogLevel.debug : svc.LogLevel.info,
+      ),
+      // On Windows, run through Task Scheduler, not the Service Control
+      // Manager: a plain Dart console app cannot do the SCM start handshake,
+      // so the SCM would kill it (error 1053).
+      windowsBackend: svc.WindowsServiceBackend.taskScheduler,
+    );
+
 class _CliContext {
   final StringSink out;
   final StringSink err;
+
+  /// The environment commands see: [baseEnvironment] over the env file's
+  /// variables.
   final Map<String, String> environment;
+
+  /// The process environment alone, without the env file: what `service
+  /// install --env NAME` captures from.
+  final Map<String, String> baseEnvironment;
+
+  /// The env file that was read, or `null` when there is none.
+  final EnvFile? envFile;
+
   final void Function(PubRelayServer server)? onServerStarted;
   final Future<void>? stopSignal;
+  final ServiceManagerFactory serviceManager;
+  final InstallationDetector detectInstall;
+  final LatestVersionLookup latestVersion;
+  final UpdateProcesses updateProcesses;
+
+  /// Whether the OS has a system-scope pub_relay service definition (see
+  /// [_systemServiceDefined]).
+  final bool Function() systemServiceDefined;
 
   _CliContext({
+    required this.updateProcesses,
+    required this.systemServiceDefined,
     required this.out,
     required this.err,
     required this.environment,
+    required this.baseEnvironment,
+    required this.envFile,
+    required this.serviceManager,
+    required this.detectInstall,
+    required this.latestVersion,
     this.onServerStarted,
     this.stopSignal,
   });
@@ -167,9 +323,11 @@ void _addConfigOptions(ArgParser parser) {
     );
 }
 
-/// A loaded configuration and a description of where it came from (shown in
-/// the startup banner and by `check-config`).
-typedef _LoadedConfig = ({RelayConfig config, String source});
+/// A loaded configuration, a description of where it came from (shown in
+/// the startup banner and by `check-config`), and the absolute path of its
+/// file ([file] is `null` for the built-in defaults; `service install` bakes
+/// it into the service command).
+typedef _LoadedConfig = ({RelayConfig config, String source, String? file});
 
 /// Loads the configuration selected by [results], or prints the problems
 /// and returns `null`.
@@ -185,11 +343,23 @@ typedef _LoadedConfig = ({RelayConfig config, String source});
 /// `<home>/cache`. The same file therefore always uses the same cache, and
 /// a relay started from any directory (e.g. by a service manager) shares
 /// it.
-_LoadedConfig? _loadConfig(ArgResults results, _CliContext context) {
+///
+/// [environment] replaces the context's environment: `service install`
+/// passes the environment the service will run with, so the configuration
+/// is validated against what the service will see. Problems are written to
+/// [err] (default: the context's stderr; `serve --log-file` passes the log
+/// file, since a service's stderr may go nowhere).
+_LoadedConfig? _loadConfig(
+  ArgResults results,
+  _CliContext context, {
+  Map<String, String>? environment,
+  StringSink? err,
+}) {
+  final errSink = err ?? context.err;
   final portText = results['port'] as String?;
   final port = portText == null ? null : int.tryParse(portText);
   if (portText != null && port == null) {
-    context.err.writeln('--port: "$portText" is not a number');
+    errSink.writeln('--port: "$portText" is not a number');
     return null;
   }
   final overrides = ConfigOverrides(
@@ -199,7 +369,7 @@ _LoadedConfig? _loadConfig(ArgResults results, _CliContext context) {
     publicUrl: results['public-url'] as String?,
     logLevel: results['log-level'] as String?,
   );
-  final env = context.environment;
+  final env = environment ?? context.environment;
   final home = pubRelayHome(environment: env);
   final homeCache = home == null ? null : p.join(home, homeCacheDirName);
 
@@ -216,6 +386,7 @@ _LoadedConfig? _loadConfig(ArgResults results, _CliContext context) {
         defaultCacheDirectory: inHome ? homeCache : null,
       ),
       source: source,
+      file: file.absolute.path,
     );
   }
 
@@ -252,9 +423,10 @@ _LoadedConfig? _loadConfig(ArgResults results, _CliContext context) {
           ? 'none (built-in defaults)'
           : 'none (built-in defaults; create '
                 '${p.join(home, configFileName)} to configure)',
+      file: null,
     );
   } on ConfigException catch (e) {
-    context.err.writeln(e);
+    errSink.writeln(e);
     return null;
   }
 }
@@ -265,11 +437,20 @@ void _describeConfig(
   RelayConfig config,
   StringSink out, {
   required String source,
+  required EnvFile? envFile,
   Uri? listening,
 }) {
   final security = config.security;
+  out.writeln('  Config:      $source');
+  if (envFile != null) {
+    // Names only: the values are secrets.
+    final names = envFile.names;
+    out.writeln(
+      '  Env file:    ${envFile.path} (${names.length} variable(s)'
+      '${names.isEmpty ? '' : ': ${names.join(', ')}'})',
+    );
+  }
   out
-    ..writeln('  Config:      $source')
     ..writeln(
       '  Listening:   ${listening ?? 'http://${config.server.host}:${config.server.port}/'}',
     )
@@ -335,6 +516,30 @@ class _ServeCommand extends Command<int> {
 
   _ServeCommand(this.context) {
     _addConfigOptions(argParser);
+    argParser.addOption(
+      'log-file',
+      valueHelp: 'path',
+      help:
+          'Append the startup banner and logs to this file instead of '
+          'stdout/stderr (a file over 10 MiB is rotated to <path>.1 at '
+          'startup). `service install` sets it on macOS, where launchd keeps '
+          'no output.',
+    );
+  }
+
+  /// A log file larger than this is rotated at startup.
+  static const int _logRotateBytes = 10 * 1024 * 1024;
+
+  /// Opens [path] for appending, rotating it to `<path>.1` first when it has
+  /// grown past [_logRotateBytes]: a relay run as a service for months would
+  /// otherwise grow it without bound. One generation is kept.
+  static IOSink _openLogFile(String path) {
+    final file = File(path);
+    file.parent.createSync(recursive: true);
+    if (file.existsSync() && file.lengthSync() > _logRotateBytes) {
+      file.renameSync('$path.1');
+    }
+    return file.openWrite(mode: FileMode.append);
   }
 
   @override
@@ -347,35 +552,66 @@ class _ServeCommand extends Command<int> {
 
   @override
   Future<int> run() async {
-    final loaded = _loadConfig(argResults!, context);
-    if (loaded == null) return ExitCodes.config;
-    final config = loaded.config;
+    // The log file is opened first, so that configuration problems land in
+    // it: a service's stderr may be discarded (launchd keeps none).
+    final logFilePath = argResults!['log-file'] as String?;
+    IOSink? logFile;
+    if (logFilePath != null && logFilePath.isNotEmpty) {
+      try {
+        logFile = _openLogFile(logFilePath);
+      } on FileSystemException catch (e) {
+        context.err.writeln('Cannot open log file $logFilePath: ${e.message}');
+        return ExitCodes.config;
+      }
+    }
+    try {
+      final err = logFile ?? context.err;
+      if (logFile != null) {
+        final warning = _envFileWarning(context.envFile);
+        if (warning != null) logFile.writeln(warning);
+      }
+      final loaded = _loadConfig(argResults!, context, err: err);
+      if (loaded == null) {
+        logFile?.writeln(
+          '${DateTime.now().toUtc().toIso8601String()} pub_relay '
+          '$pubRelayVersion did not start: invalid configuration (above).',
+        );
+        return ExitCodes.config;
+      }
+      return await _serve(loaded, logFile ?? context.out, err);
+    } finally {
+      await logFile?.close();
+    }
+  }
 
+  /// Runs the server for [loaded], writing the banner to [out] and logs to
+  /// [err] (both the log file, with `--log-file`).
+  Future<int> _serve(
+    _LoadedConfig loaded,
+    StringSink out,
+    StringSink err,
+  ) async {
+    final config = loaded.config;
     final redactor = Redactor(config.secrets);
-    final logSubscription = _setUpLogging(
-      config.logLevel,
-      redactor,
-      context.err,
-    );
+    final logSubscription = _setUpLogging(config.logLevel, redactor, err);
     try {
       final PubRelayServer server;
       try {
         server = await PubRelayServer.start(config);
       } on CacheIdentityException catch (e) {
-        context.err.writeln('Cannot start: $e');
+        err.writeln('Cannot start: $e');
         return ExitCodes.config;
       } on SocketException catch (e) {
-        context.err.writeln(
+        err.writeln(
           'Cannot listen on ${config.server.host}:${config.server.port}: '
           '${e.osError?.message ?? e.message}',
         );
         return ExitCodes.unavailable;
       } on Exception catch (e) {
-        context.err.writeln('Cannot start: ${redactor.redact('$e')}');
+        err.writeln('Cannot start: ${redactor.redact('$e')}');
         return ExitCodes.unavailable;
       }
 
-      final out = context.out;
       final listening = Uri(
         scheme: 'http',
         host: config.server.host,
@@ -383,7 +619,13 @@ class _ServeCommand extends Command<int> {
         path: '/',
       );
       out.writeln('pub_relay $pubRelayVersion');
-      _describeConfig(config, out, source: loaded.source, listening: listening);
+      _describeConfig(
+        config,
+        out,
+        source: loaded.source,
+        envFile: context.envFile,
+        listening: listening,
+      );
       out
         ..writeln(
           '  Cached:      ${server.store.blobCount} file(s), '
@@ -472,7 +714,12 @@ class _CheckConfigCommand extends Command<int> {
     final loaded = _loadConfig(argResults!, context);
     if (loaded == null) return ExitCodes.config;
     context.out.writeln('Configuration is valid.');
-    _describeConfig(loaded.config, context.out, source: loaded.source);
+    _describeConfig(
+      loaded.config,
+      context.out,
+      source: loaded.source,
+      envFile: context.envFile,
+    );
     return ExitCodes.ok;
   }
 }
