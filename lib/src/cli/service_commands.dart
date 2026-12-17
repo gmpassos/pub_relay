@@ -409,11 +409,7 @@ String? _configProblemOf(
   final loaded = _loadConfig(
     options,
     context,
-    environment: {
-      ...?envFile?.values,
-      ...captured,
-      ...descriptor.environment,
-    },
+    environment: {...?envFile?.values, ...captured, ...descriptor.environment},
     err: problems,
   );
   return loaded == null ? problems.toString().trim() : null;
