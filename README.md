@@ -1224,6 +1224,81 @@ upstream request, and requests for different packages run in parallel, up to
 Every response carries `X-Pub-Relay-Cache` with one of `HIT`, `MISS`,
 `REVALIDATED` or `STALE`.
 
+### How the cache is stored
+
+The cache is a plain directory tree, one subdirectory per upstream id:
+
+```text
+~/.pub_relay/cache/
+├── pub-dev/
+│   ├── upstream.json                  # the upstream's URL (identity check)
+│   ├── metadata/
+│   │   └── http.json                  # version listing, as the upstream sent it
+│   ├── advisories/
+│   │   └── http.json                  # security advisories
+│   └── archives/
+│       └── http/
+│           ├── 1.2.2.tar.gz           # the archive, byte for byte as published
+│           └── 1.2.2.json             # its record: SHA-256, size, published hash
+├── onepub/
+│   └── …                              # same layout, never shared with pub-dev
+└── .git-mirrors/                      # bare mirrors of relayed git repositories
+```
+
+- **Archives are kept as published.** Each version is the `.tar.gz` the
+  upstream served, unchanged, plus a small JSON record holding its SHA-256,
+  its size and the hash the upstream published (`archive_sha256`).
+  - The archive is never unpacked or re-packed. Serving it streams one
+    file from disk.
+- **Listings are kept as received.** The listing is stored exactly as the
+  upstream sent it, with its `ETag`/`Last-Modified` and fetch time. Archive
+  URLs are rewritten to point at the relay only when a response is sent, so
+  the stored copy stays the upstream's.
+- **Writes are atomic.** A file is written to a `*.partial-*` temporary and
+  renamed into place once complete and verified, so a reader never sees half
+  a file.
+
+#### Why the archives stay compressed
+
+`dart pub get` keeps a different kind of cache. `~/.pub-cache` holds each
+package *unpacked*, ready for Dart to import, and throws the downloaded
+archive away, keeping only its SHA-256 (`hosted-hashes/`). The relay's job is
+to hand the archive to other machines, so it keeps the archive itself.
+
+- **Much smaller on disk.** On one development machine, 159 package
+  versions took 31 MB as cached archives against 174 MB unpacked in
+  `~/.pub-cache`, about 5.6 times less. The exact ratio depends on the
+  packages: source code compresses well, binary assets less.
+- **Far fewer files.** It's one archive and one record per version: those
+  159 versions were 159 archives against about 12,000 unpacked files. That
+  means fewer inodes, quicker directory scans, backups and `rsync`, and a
+  cache volume that copies or snapshots fast.
+- **Verifiable.**
+  - The stored bytes are the published bytes, so their SHA-256 can be
+    checked against what the upstream published, and against the
+    `sha256` in every client's `pubspec.lock`.
+  - With `verify_on_read`, a file changed on disk is detected before it is
+    served.
+  - An unpacked package couldn't give these guarantees: re-packing it
+    produces different bytes and a different hash.
+- **Cheap to serve.**
+  - A hit is a single streamed file with a known `Content-Length`, sent as
+    it is; there is no compression work per request.
+  - The same bytes go to every client, so their lockfile hashes always
+    match.
+- **Simple housekeeping.**
+  - A version is two files, and a package is one directory. Deleting
+    `archives/<package>/` frees exactly that package.
+  - Deleting a whole `<cache>/<id>/` frees an upstream, and the relay
+    downloads again only what clients ask for.
+
+Because pub never asks the relay for a version that is already in
+`~/.pub-cache`, clearing the relay's cache doesn't make `dart pub get`
+download anything. To pull packages through the relay again, remove the
+relay's entries from pub's own cache, such as
+`~/.pub-cache/hosted/<relay host>%58<port>/`, or run with a throwaway
+`PUB_CACHE=$(mktemp -d)`.
+
 ## Authentication and security
 
 **Relay tokens** protect the relay itself:

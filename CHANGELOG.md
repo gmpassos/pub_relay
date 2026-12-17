@@ -1,3 +1,14 @@
+## 1.2.2
+
+### Documentation
+
+- The README describes how the cache is stored: the directory layout, and
+  archives kept compressed exactly as published. That is about 5.6 times less
+  disk and about 75 times fewer files than the same versions unpacked in
+  `~/.pub-cache`. It also keeps archives verifiable against `pubspec.lock`.
+- It explains why clearing the relay's cache doesn't make `dart pub get`
+  download again: pub's own cache answers first.
+
 ## 1.2.1
 
 ### Changed
