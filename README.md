@@ -184,6 +184,7 @@ lib/
   ([how it is stored](#how-the-cache-is-stored),
   [managing it](#managing-the-cache))
 - [Authentication and security](#authentication-and-security)
+  ([secure by default](#secure-by-default))
 - [GitHub Actions and other CI](#github-actions-and-other-ci)
 - [Monitoring](#monitoring)
 - [Troubleshooting](#troubleshooting)
@@ -218,18 +219,30 @@ Each case shows the relay's `pub_relay.yaml`, a project's `pubspec.yaml`,
 and the client side. Secrets always come from environment variables (or
 files), never from the YAML itself.
 
+Examples that leave out `server:` listen on `127.0.0.1`, this machine only.
+To serve other machines, add a `server.host` (and usually a `public_url`)
+plus `auth.tokens`, as in examples 1 and 7: a relay others can reach
+refuses to start without a token (see [Secure by default](#secure-by-default)).
+
 ### 1. Cache pub.dev for CI
 
-The smallest setup, which needs no file at all. To pin the address and cache
-location:
+On one machine, this needs no file at all: `pub_relay` serves pub.dev on
+`127.0.0.1:8080`. Shared with CI runners, the relay listens on the network,
+and a relay others can reach needs a token (see
+[Secure by default](#secure-by-default)):
 
 ```yaml
 # ~/.pub_relay/pub_relay.yaml
 server:
+  host: 0.0.0.0
   port: 8080
   public_url: https://pub-relay.example.com
 cache:
   directory: /var/cache/pub_relay
+auth:
+  tokens:
+    - name: ci
+      token_env: PUB_RELAY_CI_TOKEN
 ```
 
 ```yaml
@@ -240,6 +253,7 @@ dependencies:
 
 ```sh
 export PUB_HOSTED_URL=https://pub-relay.example.com
+dart pub token add https://pub-relay.example.com --env-var PUB_RELAY_CI_TOKEN
 dart pub get
 ```
 
@@ -535,15 +549,18 @@ You can install `pub_relay` in any of these ways:
   COPY --from=build /pub_relay /pub_relay
   EXPOSE 8080
   VOLUME /cache
-  ENTRYPOINT ["/pub_relay", "serve", "--cache-dir", "/cache"]
+  # 0.0.0.0: inside a container, 127.0.0.1 can't be reached from outside.
+  ENTRYPOINT ["/pub_relay", "serve", "--host", "0.0.0.0", "--cache-dir", "/cache"]
   ```
 
-  Then run it:
+  Listening on `0.0.0.0` makes the relay reachable by others, so the
+  configuration needs `auth.tokens` (see
+  [Secure by default](#secure-by-default)). Then run it:
 
   ```bash
   docker run -d -p 8080:8080 -v pub-relay-cache:/cache \
     -v $PWD/pub_relay.yaml:/pub_relay.yaml \
-    -e ONEPUB_TOKEN pub-relay -c /pub_relay.yaml
+    -e ONEPUB_TOKEN -e PUB_RELAY_CI_TOKEN pub-relay -c /pub_relay.yaml
   ```
 
 ## Running the server
@@ -648,7 +665,7 @@ Other commands:
 At startup the relay prints its routes and the `PUB_HOSTED_URL` to use:
 
 ```text
-pub_relay 1.0.0
+pub_relay 2.0.0
   Config:      /home/relay/.pub_relay/pub_relay.yaml (default location)
   Listening:   http://0.0.0.0:8080/
   Public URL:  https://pub-relay.example.com/
@@ -676,8 +693,13 @@ Task Scheduler on Windows. This wraps
 service.
 
 ```sh
-# Install and start it, for the current user (no elevated privileges):
+# Install and start it, for the current user (no elevated privileges),
+# serving this machine:
 pub_relay service install --port 8080
+
+# Serving the network: 0.0.0.0 needs a client token (auth.tokens with
+# token_env: PUB_RELAY_CI_TOKEN in the config); --env stores its value.
+pub_relay service install --host 0.0.0.0 --env PUB_RELAY_CI_TOKEN
 
 # With secrets: copy $ONEPUB_TOKEN into the service's pub_relay.env.
 pub_relay service install -c ~/relay/pub_relay.yaml --env ONEPUB_TOKEN
@@ -1128,7 +1150,7 @@ typo is caught rather than silently ignored.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `server.host` | `0.0.0.0` | Address to listen on. |
+| `server.host` | `127.0.0.1` | Address to listen on. The default serves this machine only; `0.0.0.0` (or `::`) serves the network, and then needs `auth.tokens` (see [Secure by default](#secure-by-default)). |
 | `server.port` | `8080` | Port to listen on. |
 | `server.public_url` | from `Host` | External base URL, used to build rewritten archive URLs. Set it behind a proxy or when the relay is under a sub-path. |
 | `server.trust_proxy_headers` | `false` | Honour `X-Forwarded-Proto/-Host/-Prefix/-For`. Enable only behind a proxy that sets them. |
@@ -1156,7 +1178,7 @@ typo is caught rather than silently ignored.
 | `upstreams[].retry.initial_delay/max_delay` | `200ms/5s` | Exponential backoff with jitter. `Retry-After` is honoured up to `max_delay`. |
 | `upstreams[].max_connections` | `16` | Most concurrent connections to this upstream. |
 | `routes[].prefix` / `routes[].upstream` | `/<id>/` | Path prefix to upstream. Prefixes may not start with `api`, `packages` or `-`. |
-| `auth.required` | `true` if tokens are listed | Whether clients need a relay token (except on passthrough routes). |
+| `auth.required` | `true` if tokens are listed or the relay is not local-only | Whether clients need a relay token (except on passthrough routes). `false` opens a relay others can reach, on purpose. |
 | `auth.tokens[]` | none | `name`, `token_env`/`token_file`, optional `upstreams: [ids]` scope, optional `admin: true`. |
 | `security.allowed_networks` | everyone | Client CIDRs allowed to connect. |
 | `security.stats_require_admin` | `false` | Whether `/-/stats` and `/-/metrics` need an admin token. |
@@ -1379,6 +1401,32 @@ pub_relay cache import cache.bundle
   originals again.
 
 ## Authentication and security
+
+### Secure by default
+
+A relay is open to anyone only when only this machine can reach it.
+Anything else needs a client token.
+
+- **Local-only** means all of these hold:
+  - `server.host` is a loopback address (`127.0.0.1`, the default, any
+    `127.x.x.x`, `::1` or `localhost`).
+  - `trust_proxy_headers` is off.
+  - `public_url`, if set, is a loopback URL.
+
+  A reverse proxy in front makes the relay public, even when the relay
+  itself listens on `127.0.0.1`.
+- **A relay others can reach needs `auth.tokens`.** Without them,
+  `pub_relay serve`, `check-config` and `service install` refuse the
+  configuration and name what made the relay reachable. That covers
+  `host: 0.0.0.0` (or `--host`), `trust_proxy_headers` and a non-local
+  `public_url`.
+- **Opting out is explicit.** `auth.required: false` lets anyone who can
+  reach the relay use it, for example a pub.dev-only mirror on a trusted
+  network. The startup output then says `Client auth: NONE: anyone who can
+  reach … can use it`, and a warning is logged. Your `token`-mode upstreams,
+  such as a OnePub route, are then readable by all of them.
+- **A relay whose every upstream uses passthrough needs no relay token.**
+  Each client's own upstream credential is checked for every package.
 
 **Relay tokens** protect the relay itself:
 

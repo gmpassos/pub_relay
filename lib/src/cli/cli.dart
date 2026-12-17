@@ -303,7 +303,11 @@ void _addConfigOptions(ArgParser parser) {
     )
     ..addOption(
       'host',
-      help: 'Address to listen on (overrides server.host).',
+      help:
+          'Address to listen on (overrides server.host; default 127.0.0.1, '
+          'this machine only). Any other address makes the relay reachable '
+          'by others, so it then needs auth.tokens (or auth.required: '
+          'false).',
       valueHelp: 'address',
     )
     ..addOption(
@@ -449,6 +453,35 @@ _LoadedConfig? _loadConfig(
   }
 }
 
+/// The "Client auth" line of [_describeConfig]: whether clients need a
+/// token, and plainly when a relay others can reach is open to them (the
+/// warning for `auth.required: false` on a non-local relay).
+String _describeClientAuth(RelayConfig config) {
+  final security = config.security;
+  final tokens = '${security.tokens.length} token(s)';
+  final networks = security.allowedNetworks.isEmpty
+      ? ''
+      : ', networks ${security.allowedNetworks.join(', ')}';
+  if (security.authRequired) return 'required, $tokens$networks';
+  final open = config.server.localOnly
+      ? 'none (local only)'
+      : 'NONE: anyone who can reach ${_reachableAt(config.server)} can use it';
+  return security.tokens.isEmpty
+      ? '$open$networks'
+      : 'optional, $tokens; $open$networks';
+}
+
+/// Where clients reach [server]: its public URL, else its listen address.
+String _reachableAt(ServerConfig server) =>
+    server.publicUrl?.toString() ??
+    'http://${server.host.contains(':') ? '[${server.host}]' : server.host}'
+        ':${server.port}/';
+
+/// Whether [config] lets anyone who can reach it use it, although it is
+/// not local-only (the deliberate `auth.required: false`).
+bool _openToOthers(RelayConfig config) =>
+    !config.security.authRequired && !config.server.localOnly;
+
 /// Describes the configuration (shared by the startup banner and
 /// `check-config`).
 void _describeConfig(
@@ -457,7 +490,6 @@ void _describeConfig(
   required String source,
   required EnvFile? envFile,
 }) {
-  final security = config.security;
   out.writeln('  Config:      $source');
   if (envFile != null) {
     // Names only: the values are secrets.
@@ -479,11 +511,7 @@ void _describeConfig(
       '${config.server.trustProxyHeaders ? ' (X-Forwarded-* trusted)' : ''}',
     )
     ..writeln('  Cache:       ${config.cache.directory}')
-    ..writeln(
-      '  Client auth: ${security.authRequired ? 'required' : 'optional'}, '
-      '${security.tokens.length} token(s)'
-      '${security.allowedNetworks.isEmpty ? '' : ', networks ${security.allowedNetworks.join(', ')}'}',
-    )
+    ..writeln('  Client auth: ${_describeClientAuth(config)}')
     ..writeln('  Routes:');
   final width = config.routes.fold(
     0,
@@ -625,6 +653,14 @@ class _ServeCommand extends Command<int> {
         source: loaded.source,
         envFile: context.envFile,
       );
+      if (_openToOthers(config)) {
+        // Also as a log record, so it reaches --log-file and log collectors.
+        Logger('pub_relay').warning(
+          'Client auth is off (auth.required: false): anyone who can reach '
+          '${_reachableAt(config.server)} can use this relay, including its '
+          'token-mode upstreams.',
+        );
+      }
 
       // One relay per cache: the lock also tells `pub_relay cache` commands
       // that change the cache to stay away while this relay runs.

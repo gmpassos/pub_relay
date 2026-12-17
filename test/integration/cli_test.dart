@@ -377,6 +377,115 @@ auth:
     });
   });
 
+  group('secure by default', () {
+    test('check-config refuses a reachable relay without a token', () async {
+      final config = writeConfig('''
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+''');
+      var (code, out, err) = await run(['check-config', '-c', config.path]);
+      expect(code, 0, reason: err);
+      expect(out, contains('Listening:   http://127.0.0.1:8080/'));
+      expect(out, contains('Client auth: none (local only)'));
+
+      (code, _, err) = await run([
+        'check-config',
+        '-c',
+        config.path,
+        '--host',
+        '0.0.0.0',
+      ]);
+      expect(code, ExitCodes.config);
+      expect(err, contains('server.host 0.0.0.0 makes this relay reachable'));
+    });
+
+    test('an opted-out relay warns that anyone can use it', () async {
+      final config = writeConfig('''
+server:
+  host: 0.0.0.0
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+auth:
+  required: false
+''');
+      final (code, out, err) = await run(['check-config', '-c', config.path]);
+      expect(code, 0, reason: err);
+      expect(
+        out,
+        contains(
+          'Client auth: NONE: anyone who can reach http://0.0.0.0:8080/ '
+          'can use it',
+        ),
+      );
+    });
+
+    test(
+      'a reachable relay with a token refuses requests without it',
+      () async {
+        upstream.publish('alpha', '1.0.0');
+        final config = writeConfig('''
+server:
+  host: 0.0.0.0
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+auth:
+  tokens:
+    - name: dev
+      token_env: DEV_TOKEN
+''');
+        final stop = Completer<void>();
+        final started = Completer<PubRelayServer>();
+        final serving = run(
+          [
+            '-c',
+            config.path,
+            '--port',
+            '0',
+            '--cache-dir',
+            p.join(dir.path, 'cache'),
+            '--log-level',
+            'off',
+          ],
+          environment: {'DEV_TOKEN': 'a-dev-token-0123456789'},
+          onServerStarted: started.complete,
+          stopSignal: stop.future,
+        );
+        final server = await started.future;
+        final url = Uri.parse(
+          'http://127.0.0.1:${server.port}/api/packages/alpha',
+        );
+        Future<int> status([String? token]) async {
+          final client = HttpClient();
+          try {
+            final request = await client.getUrl(url);
+            if (token != null) {
+              request.headers.set('authorization', 'Bearer $token');
+            }
+            final response = await request.close();
+            await response.drain<void>();
+            return response.statusCode;
+          } finally {
+            client.close(force: true);
+          }
+        }
+
+        expect(await status(), 401);
+        expect(await status('wrong-token-0123456789'), 401);
+        expect(await status('a-dev-token-0123456789'), 200);
+        stop.complete();
+        final (code, out, _) = await serving;
+        expect(code, 0);
+        expect(out, contains('Client auth: required, 1 token(s)'));
+      },
+    );
+  });
+
   group('error paths', () {
     test('invalid --port, --url, --timeout and --token-env', () async {
       expect(
@@ -421,11 +530,14 @@ auth:
     test('serve reports a busy port and a cache identity conflict', () async {
       final busy = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(busy.close);
+      // Open on purpose: one run binds a non-local address (192.0.2.1).
       final config = writeConfig('''
 upstreams:
   - id: main
     url: ${upstream.url}
     allow_http: true
+auth:
+  required: false
 ''');
       final cacheDir = p.join(dir.path, 'cache');
       final (busyCode, busyOut, busyErr) = await run([
