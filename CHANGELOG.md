@@ -1,3 +1,42 @@
+## 1.3.0
+
+### Added
+
+- **`pub_relay cache`** manages the cache directory:
+  - `info` and `list` show what is cached, with sizes and last-served times.
+  - `verify [--fix]` re-hashes every archive against its record.
+  - `remove <upstream> <package>[@<version>]` and `clear (<upstream>... |
+    --all)` delete entries.
+  - `prune` evicts by `--older-than`, `--keep-versions` or `--max-size`
+    (least recently served first), with `--dry-run`.
+  - `clean` removes leftovers (interrupted writes, unpaired records or
+    archives, unused listings), never a valid archive.
+  - `warm <pubspec.lock>` asks a running relay for every hosted package of
+    a lockfile.
+  - `import-pub-cache <upstream>` fills the cache from packages unpacked in
+    `~/.pub-cache`, rebuilding their archives.
+  - `export` and `import` move the cache as one file, and every archive is
+    verified when it is imported.
+  - The commands read the configuration without its tokens.
+- **Cache lock.** A running relay holds `<cache>/.pub_relay.lock`. The cache
+  commands that change the cache refuse to run under it (`--force` overrides
+  this), and a second relay on the same cache refuses to start.
+- **Last-served time.** A cache hit renews the archive record's
+  modification time, at most hourly, and `prune` uses it. Records now also
+  name their package and version.
+- **Rebuilt archives.** For a version whose archive was rebuilt by
+  `import-pub-cache`, the relay serves the rebuilt archive's hash in its
+  listings, so `dart pub get` accepts it.
+
+### Documentation
+
+- The README describes how the cache is stored: the directory layout, and
+  archives kept compressed exactly as published. That is about 5.6 times less
+  disk and about 75 times fewer files than the same versions unpacked in
+  `~/.pub-cache`. It also keeps archives verifiable against `pubspec.lock`.
+- It explains why clearing the relay's cache doesn't make `dart pub get`
+  download again: pub's own cache answers first.
+
 ## 1.2.1
 
 ### Changed

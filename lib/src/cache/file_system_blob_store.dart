@@ -58,13 +58,14 @@ class FileSystemBlobStore implements BlobStore {
     _sizesCache.clear();
     _totalSize = 0;
     var swept = 0;
-    // Top-level directories whose name starts with "." are not blobs (keys
+    // Top-level entries whose name starts with "." are not blobs (keys
     // never start with "."): the relay keeps git mirrors in
-    // `.git-mirrors`, which must be neither counted nor swept.
+    // `.git-mirrors` and its lock in `.pub_relay.lock`, which must be
+    // neither counted nor swept.
     Stream<FileSystemEntity> entities() async* {
       await for (final top in root.list(followLinks: false)) {
+        if (p.basename(top.path).startsWith('.')) continue;
         if (top is Directory) {
-          if (p.basename(top.path).startsWith('.')) continue;
           yield* top.list(recursive: true, followLinks: false);
         } else {
           yield top;
@@ -161,6 +162,18 @@ class FileSystemBlobStore implements BlobStore {
       throw BlobStoreException('cannot delete $key', e);
     }
     _forget(key);
+  }
+
+  @override
+  Future<void> touch(String key) async {
+    final file = _file(key);
+    try {
+      await file.setLastModified(DateTime.now());
+    } on PathNotFoundException {
+      // Gone: nothing to mark.
+    } on FileSystemException catch (e) {
+      throw BlobStoreException('cannot touch $key', e);
+    }
   }
 
   @override

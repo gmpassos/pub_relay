@@ -82,6 +82,11 @@ abstract interface class BlobStore {
   /// Deletes the blob at [key]; no-op when absent.
   Future<void> delete(String key);
 
+  /// Sets the modification time of the blob at [key] to now, without
+  /// changing its content; no-op when absent. Marks when an archive was
+  /// last served.
+  Future<void> touch(String key);
+
   /// Total bytes of committed blobs.
   int get totalSize;
 

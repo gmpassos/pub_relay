@@ -13,20 +13,26 @@ import 'package:args/command_runner.dart';
 import 'package:dart_service_manager/dart_service_manager.dart' as svc;
 import 'package:logging/logging.dart';
 import 'package:path/path.dart' as p;
+import 'package:yaml/yaml.dart';
 
+import '../cache/cache_admin.dart';
+import '../cache/cache_lock.dart';
 import '../config/config_loader.dart';
 import '../config/relay_config.dart';
 import '../config/units.dart';
+import '../pub/pub_paths.dart' show isValidPackageName, isValidVersion;
 import '../server/relay_server.dart';
 import '../update/installation.dart';
 import '../update/latest_version.dart';
 import '../update/service_targets.dart';
 import '../util/env_file.dart';
 import '../util/onepub_login.dart' show onepubPathEnvVar;
+import '../util/pub_tokens.dart' show normalizeHostedUrl;
 import '../util/redactor.dart';
 import '../util/user_home.dart';
 import '../version.dart';
 
+part 'cache_commands.dart';
 part 'service_commands.dart';
 part 'update_command.dart';
 
@@ -156,6 +162,7 @@ Future<int> runCli(
         ..addCommand(_StatsCommand(context))
         ..addCommand(_HealthCommand(context))
         ..addCommand(_SetupClientCommand(context))
+        ..addCommand(_CacheCommand(context))
         ..addCommand(_ServiceCommand(context))
         ..addCommand(_UpdateCommand(context));
 
@@ -350,25 +357,33 @@ typedef _LoadedConfig = ({RelayConfig config, String source, String? file});
 /// is validated against what the service will see. Problems are written to
 /// [err] (default: the context's stderr; `serve --log-file` passes the log
 /// file, since a service's stderr may go nowhere).
+///
+/// With [resolveSecrets] `false` no token is read (see [parseRelayConfig]):
+/// the `cache` commands need the cache directory and the upstreams, not
+/// credentials. Options a command does not define (the `cache` commands
+/// take only `--config` and `--cache-dir`) count as not given.
 _LoadedConfig? _loadConfig(
   ArgResults results,
   _CliContext context, {
   Map<String, String>? environment,
   StringSink? err,
+  bool resolveSecrets = true,
 }) {
   final errSink = err ?? context.err;
-  final portText = results['port'] as String?;
+  String? option(String name) =>
+      results.options.contains(name) ? results[name] as String? : null;
+  final portText = option('port');
   final port = portText == null ? null : int.tryParse(portText);
   if (portText != null && port == null) {
     errSink.writeln('--port: "$portText" is not a number');
     return null;
   }
   final overrides = ConfigOverrides(
-    host: results['host'] as String?,
+    host: option('host'),
     port: port,
-    cacheDirectory: results['cache-dir'] as String?,
-    publicUrl: results['public-url'] as String?,
-    logLevel: results['log-level'] as String?,
+    cacheDirectory: option('cache-dir'),
+    publicUrl: option('public-url'),
+    logLevel: option('log-level'),
   );
   final env = environment ?? context.environment;
   final home = pubRelayHome(environment: env);
@@ -385,6 +400,7 @@ _LoadedConfig? _loadConfig(
         overrides: overrides,
         environment: env,
         defaultCacheDirectory: inHome ? homeCache : null,
+        resolveSecrets: resolveSecrets,
       ),
       source: source,
       file: file.absolute.path,
@@ -392,7 +408,7 @@ _LoadedConfig? _loadConfig(
   }
 
   try {
-    final explicit = results['config'] as String?;
+    final explicit = option('config');
     if (explicit != null) {
       return load(File(explicit), p.absolute(explicit));
     }
@@ -419,6 +435,7 @@ _LoadedConfig? _loadConfig(
         overrides: overrides,
         environment: env,
         defaultCacheDirectory: homeCache,
+        resolveSecrets: resolveSecrets,
       ),
       source: home == null
           ? 'none (built-in defaults)'
@@ -609,19 +626,46 @@ class _ServeCommand extends Command<int> {
         envFile: context.envFile,
       );
 
+      // One relay per cache: the lock also tells `pub_relay cache` commands
+      // that change the cache to stay away while this relay runs.
+      final cacheDirectory = config.cache.directory;
+      final CacheLock? cacheLock;
+      try {
+        cacheLock = CacheLock.tryAcquire(
+          cacheDirectory,
+          holder: _lockHolder(config, null),
+        );
+      } on FileSystemException catch (e) {
+        err.writeln('Cannot start: cannot lock $cacheDirectory: ${e.message}');
+        return ExitCodes.unavailable;
+      }
+      if (cacheLock == null) {
+        err.writeln(
+          'Cannot start: the cache $cacheDirectory is in use by another '
+          'pub_relay (${CacheLock.describe(CacheLock.holderOf(cacheDirectory))}). '
+          'A cache serves one relay at a time: stop it, or give this one '
+          'another --cache-dir.',
+        );
+        return ExitCodes.unavailable;
+      }
+
       final PubRelayServer server;
       try {
         server = await PubRelayServer.start(config);
       } on CacheIdentityException catch (e) {
+        cacheLock.release();
         err.writeln('Cannot start: $e');
         return ExitCodes.config;
       } on SocketException catch (e) {
+        cacheLock.release();
         err.writeln(_listenFailure(config, e));
         return ExitCodes.unavailable;
       } on Exception catch (e) {
+        cacheLock.release();
         err.writeln('Cannot start: ${redactor.redact('$e')}');
         return ExitCodes.unavailable;
       }
+      cacheLock.record(_lockHolder(config, server.port));
 
       // Port 0 asks for any free port: the one chosen is only known now.
       if (config.server.port == 0) {
@@ -645,11 +689,24 @@ class _ServeCommand extends Command<int> {
         const Duration(seconds: 10),
         onTimeout: () => server.close(force: true),
       );
+      cacheLock.release();
       return ExitCodes.ok;
     } finally {
       await logSubscription.cancel();
     }
   }
+
+  /// The record a running relay leaves in its cache lock (see [CacheLock]):
+  /// who to look for when the lock is found taken. [port] is the bound
+  /// port once known.
+  static Map<String, Object?> _lockHolder(RelayConfig config, int? port) => {
+    'pid': pid,
+    'url':
+        'http://${config.server.host.contains(':') ? '[${config.server.host}]' : config.server.host}'
+        ':${port ?? config.server.port}/',
+    'version': pubRelayVersion,
+    'started_at': DateTime.now().toUtc().toIso8601String(),
+  };
 
   /// The message for a listening socket [config] could not open, with what
   /// to do about the common causes: the address is taken (often by another

@@ -620,12 +620,14 @@ class PubRelayServer {
     if (upstream.isPassthrough) {
       _rememberPassthrough(upstream, forwardedAuthorization, package);
     }
+    final archiveHashes = await upstream.archives.rebuiltHashes(package);
     await _sendMetadata(
       request,
       upstream,
       result,
-      result.listing!.rewritten(routeBase),
+      result.listing!.rewritten(routeBase, archiveHashes: archiveHashes),
       routeBase,
+      archiveHashes: archiveHashes,
     );
     return _label(result.outcome);
   }
@@ -643,8 +645,13 @@ class PubRelayServer {
       revalidate: upstream.isPassthrough,
       clientAuthorization: forwardedAuthorization,
     );
+    final archiveHashes = await upstream.archives.rebuiltHashes(package);
     var entry = result.found
-        ? result.listing!.rewrittenVersion(version, routeBase)
+        ? result.listing!.rewrittenVersion(
+            version,
+            routeBase,
+            archiveHashes: archiveHashes,
+          )
         : null;
     if (entry == null && result.outcome == CacheOutcome.hit) {
       // Possibly published after the listing was cached: check upstream.
@@ -656,7 +663,11 @@ class PubRelayServer {
         record: false,
       );
       entry = result.found
-          ? result.listing!.rewrittenVersion(version, routeBase)
+          ? result.listing!.rewrittenVersion(
+              version,
+              routeBase,
+              archiveHashes: archiveHashes,
+            )
           : null;
     }
     if (entry == null) {
@@ -669,7 +680,15 @@ class PubRelayServer {
     if (upstream.isPassthrough) {
       _rememberPassthrough(upstream, forwardedAuthorization, package);
     }
-    await _sendMetadata(request, upstream, result, entry, routeBase, version);
+    await _sendMetadata(
+      request,
+      upstream,
+      result,
+      entry,
+      routeBase,
+      version: version,
+      archiveHashes: archiveHashes,
+    );
     return _label(result.outcome);
   }
 
@@ -697,14 +716,24 @@ class PubRelayServer {
     _Upstream upstream,
     MetadataResult result,
     Object? body,
-    Uri? routeBase, [
+    Uri? routeBase, {
     String? version,
-  ]) async {
+    Map<String, String> archiveHashes = const {},
+  }) async {
     // The served body depends on the cached document, the route base used
-    // for rewriting and (for version info) the version.
+    // for rewriting, (for version info) the version, and the rebuilt
+    // archives' hashes put in place of the published ones: an import or
+    // removal changes the body without changing the cached document, and a
+    // client or proxy revalidating with the old ETag must not get a 304.
+    final rebuilt = [
+      for (final MapEntry(:key, :value) in archiveHashes.entries) '$key=$value',
+    ]..sort();
     final etagSeed = sha256
         .convert(
-          utf8.encode('${result.entry.bodyHash}|$routeBase|${version ?? ''}'),
+          utf8.encode(
+            '${result.entry.bodyHash}|$routeBase|${version ?? ''}|'
+            '${rebuilt.join(',')}',
+          ),
         )
         .toString()
         .substring(0, 32);
