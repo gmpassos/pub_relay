@@ -1,3 +1,46 @@
+## 3.0.0
+
+### Breaking
+
+- **`pub_relay check-config` is now `pub_relay config check`.** It works
+  exactly as before, with the same options and exit codes. Update scripts
+  and CI steps that call `check-config`.
+
+### Added
+
+- **`pub_relay config`** manages the configuration file. Each subcommand
+  takes `-c <path>` and defaults to the file the relay would use.
+  - `config path` shows the lookup order, the file chosen and why, and the
+    cache and env file that go with it.
+  - `config init` writes a commented starter (`--upstream id=url`,
+    `--host`, `--port`, `--cache-dir`, `--public-url`). It replaces an
+    existing file only with `--force`, keeping a `.bak`.
+  - `config edit` opens the file in `$VISUAL`/`$EDITOR` and checks it when
+    the editor exits.
+  - `config show` prints the summary without reading tokens; `--raw`
+    prints the file.
+  - `config check` is the old `check-config`.
+- **`pub_relay config wizard`** creates or edits the configuration in
+  full-screen forms covering every key: the server, cache, logging, client
+  tokens, hosted and git-packages upstreams (with their packages), routes,
+  git sources and security.
+  - Comments and layout of the file are kept (it edits with `yaml_edit`).
+  - Tokens are never written into the file. Client tokens can be generated
+    into `pub_relay.env` or a private token file.
+  - Making the relay reachable by others offers a client token at once.
+  - Renaming or removing an upstream updates the routes,
+    `default_upstream` and token scopes that name it.
+  - Saving validates the file first, shows a summary and a diff, and keeps
+    the old file as `.bak`.
+- **`pub_relay dashboard`**: a full-screen view with four tabs.
+  - **Relay:** live health and statistics, per upstream and git source.
+  - **Cache:** upstreams and archives, with verify, remove, prune and clean.
+  - **Service:** status and info, with start, stop, restart, log and
+    install.
+  - **Config:** path and check results, plus the wizard and your editor.
+- The terminal UI comes from the new [omnytui](https://pub.dev/packages/omnytui)
+  package.
+
 ## 2.0.0
 
 ### Breaking

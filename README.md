@@ -161,7 +161,8 @@ lib/
     ├── cache/              # BlobStore (filesystem), metadata and archive caches, cache admin and lock
     ├── git/                # git runner, mirrors, smart-HTTP, git views, archive builder
     ├── stats/              # counters, latency histograms, Prometheus format
-    ├── cli/                # serve, check-config, stats, health, setup-client, cache, service, update
+    ├── cli/                # serve, config, dashboard, stats, health, setup-client, cache, service, update
+    ├── dashboard/          # the dashboard and the configuration wizard (on omnytui)
     ├── update/             # installation detection, latest version, service targets
     └── util/               # in-flight dedup, semaphore, redactor, IP networks, home dir, env file
 ```
@@ -172,6 +173,9 @@ lib/
 - [Configuration examples](#configuration-examples)
 - [Installation](#installation)
 - [Running the server](#running-the-server)
+- [Creating and editing the configuration](#creating-and-editing-the-configuration)
+  ([the wizard](#the-wizard))
+- [Dashboard](#dashboard)
 - [Run as a service](#run-as-a-service)
 - [Update](#update)
 - [Configuring Dart and Flutter clients](#configuring-dart-and-flutter-clients)
@@ -627,8 +631,9 @@ A typical server setup:
 └── cache/              # created automatically
 ```
 
-The startup banner and `check-config` both print which configuration was
-used (`Config: ~/.pub_relay/pub_relay.yaml (default location)`).
+The startup banner and `config check` both print which configuration was
+used (`Config: ~/.pub_relay/pub_relay.yaml (default location)`), and
+`pub_relay config path` shows the whole lookup order.
 
 ### Secrets in `pub_relay.env`
 
@@ -649,7 +654,7 @@ export GITHUB_TOKEN="…"
   `$VAR` expansion and no inline comments, so a token may contain any
   character.
 - A variable set in the real environment wins over the file.
-- Only variable names are ever printed (by the banner, `check-config` and
+- Only variable names are ever printed (by the banner, `config check` and
   `service info`). A malformed line is reported by its line number only.
 - `pub_relay service install --env NAME` writes the file for you (see
   [Run as a service](#run-as-a-service)).
@@ -658,14 +663,15 @@ Other commands:
 
 | Command | Purpose |
 |---|---|
-| `pub_relay check-config -c pub_relay.yaml` | Validate a configuration, including that token environment variables and files exist, and print a summary. Exit code 78 on errors. |
+| `pub_relay config check -c pub_relay.yaml` | Validate a configuration, including that token environment variables and files exist, and print a summary. Exit code 78 on errors. The other `config` subcommands are in [Creating and editing the configuration](#creating-and-editing-the-configuration). |
+| `pub_relay dashboard` | A full-screen view of the running relay, its cache, its service and its configuration. See [Dashboard](#dashboard). |
 | `pub_relay stats [--url URL] [--token T] [--json]` | Print statistics of a running relay. `--url` defaults to `$PUB_RELAY_URL` or `http://127.0.0.1:8080/`, `--token` to `$PUB_RELAY_TOKEN`. |
 | `pub_relay health [--url URL]` | Exit 0 if a running relay is healthy, non-zero otherwise. Use it as a container or CI health check. |
 
 At startup the relay prints its routes and the `PUB_HOSTED_URL` to use:
 
 ```text
-pub_relay 2.0.0
+pub_relay 3.0.0
   Config:      /home/relay/.pub_relay/pub_relay.yaml (default location)
   Listening:   http://0.0.0.0:8080/
   Public URL:  https://pub-relay.example.com/
@@ -682,6 +688,95 @@ Point clients at it with:
 
 It stops gracefully on Ctrl+C or `SIGTERM`: requests already in progress
 finish first.
+
+## Creating and editing the configuration
+
+`pub_relay config` finds, creates, checks and edits the configuration file.
+Every subcommand works on the file the relay would use (see
+[Where the configuration and cache live](#where-the-configuration-and-cache-live)),
+or on another one given with `-c <path>`.
+
+| Command | What it does |
+|---|---|
+| `pub_relay config path` | Shows the lookup order, which file is used and why, and the cache and env file that go with it. |
+| `pub_relay config init` | Writes a commented starter file: pub.dev, plus each `--upstream id=url` served at `/<id>/`. Also takes `--host`, `--port`, `--cache-dir` and `--public-url`. An existing file is only replaced with `--force`, and is kept as `<file>.bak`. |
+| `pub_relay config wizard` | Creates or edits the file in full-screen forms. See [The wizard](#the-wizard). |
+| `pub_relay config edit` | Opens the file in `$VISUAL` or `$EDITOR` (notepad on Windows, vi elsewhere), creating it from the starter if missing. It is checked when the editor exits, and you are offered another round if it is invalid. |
+| `pub_relay config show` | Prints the summary the banner shows, without reading any token, so it works before the tokens are set up. `--raw` prints the file itself. |
+| `pub_relay config check` | Validates the file, including that every token variable and file exists, and prints the summary. Exit code 78 on errors. Use it in CI and before restarting a service. |
+
+```sh
+pub_relay config init --port 8888 \
+  --upstream onepub=https://onepub.dev/api/your-org-id/
+pub_relay config wizard        # fill in the rest
+pub_relay config check
+```
+
+### The wizard
+
+`pub_relay config wizard` edits every part of the configuration in forms:
+the server, the cache, logging, client tokens, upstreams (hosted, or git
+packages with their package list), routes, git sources and security.
+
+- **New file.** The wizard walks through the sections in order, starting
+  from the starter configuration.
+- **Existing file.** A menu lists each section with a one-line summary.
+  Changes are written with [`yaml_edit`](https://pub.dev/packages/yaml_edit),
+  so your comments and the layout of everything you did not touch are kept.
+- **Advanced settings.** Common settings are shown by default. Press `A` in
+  the menu for the rest: timeouts, retries, per-upstream cache policies,
+  size limits and so on. A setting that is already in the file is always
+  shown.
+- **Defaults.** A blank field, or `(default)`, removes the key, so the
+  built-in default applies. Each field's help line names that default.
+- **Tokens are never written into the file.** An upstream's or git source's
+  token comes from an environment variable, a file, or (hosted upstreams)
+  `onepub login` / `dart pub token add`.
+- **Client tokens can be generated.** 64 random hex digits go either into
+  `pub_relay.env` under a variable you name, or into a private token file.
+  The token is never shown, and it is written only when you save.
+- **Secure by default.** When you make the relay reachable by others (any
+  host other than loopback, a trusted proxy, or a public URL), the wizard
+  offers to generate a client token at once.
+- **Consistency.** Adding an upstream offers it a `/<id>/` route. Renaming
+  one updates the routes, `default_upstream` and token scopes that name it.
+  Removing one removes them too.
+- **Review and save** (`s`). The file is validated first; problems keep it
+  from being saved. Then you see the summary, any warnings (such as a token
+  variable that is not set yet), the generated tokens, and a diff of the
+  file. After you confirm, the old file is kept as `<file>.bak`.
+
+Keys: `↑↓` move, `Enter` opens or edits, `a` adds, `x` removes, `p` lists a
+git view's packages, `Esc` goes back, `q` quits. In a form, `Tab`/`↑↓` move
+between fields, `Space` or `←→` change a choice, `End` jumps to Submit and
+`Esc` cancels.
+
+## Dashboard
+
+`pub_relay dashboard` is a full-screen view of the relay and the machine it
+runs on, with four tabs (`1`-`4` or `Tab` to switch, `q` to quit):
+
+| Tab | Shows | Keys |
+|---|---|---|
+| **Relay** | Health, version and uptime, routes, and live statistics: requests, cache hit rate, bytes served and downloaded, errors, per upstream and per git source. Refreshes every 2 seconds (`--interval`). An unreachable relay is shown as such, and the tab keeps retrying. | `↑↓` scroll, `r` refresh |
+| **Cache** | The cache on disk, per upstream: packages, archives and size. `Enter` lists an upstream's archives, with their last-served time. | `v` verify, `x` remove an archive, `p` prune (a form, dry run by default), `c` clean (lists what it would delete first) |
+| **Service** | `service status` and `service info`. | `s` start, `S` stop, `R` restart, `l` log, `i` install |
+| **Config** | `config path` and `config check`. | `w` the [wizard](#the-wizard), `e` your editor, `c` check again |
+
+```sh
+pub_relay dashboard                       # the relay of the default config
+pub_relay dashboard -c relay.yaml         # another configuration
+pub_relay dashboard --url https://pub-relay.example.com/ --token "$ADMIN_TOKEN"
+```
+
+The relay watched is the one the configuration describes: its `public_url`,
+else its listen address. `--url` (or `$PUB_RELAY_URL`) overrides that.
+Statistics that need an admin token
+(`security.stats_require_admin`) take `--token` or `$PUB_RELAY_TOKEN`.
+
+Cache and service actions run the same commands as `pub_relay cache …` and
+`pub_relay service …`, with the same locking and messages. The dashboard
+is built on [omnytui](https://pub.dev/packages/omnytui).
 
 ## Run as a service
 
@@ -1416,7 +1511,7 @@ Anything else needs a client token.
   A reverse proxy in front makes the relay public, even when the relay
   itself listens on `127.0.0.1`.
 - **A relay others can reach needs `auth.tokens`.** Without them,
-  `pub_relay serve`, `check-config` and `service install` refuse the
+  `pub_relay serve`, `config check` and `service install` refuse the
   configuration and name what made the relay reachable. That covers
   `host: 0.0.0.0` (or `--host`), `trust_proxy_headers` and a non-local
   `public_url`.
