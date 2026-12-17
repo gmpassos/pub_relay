@@ -8,6 +8,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:logging/logging.dart';
@@ -73,6 +74,16 @@ class ArchiveCache {
   /// any later modification (corruption, tampering) is still caught.
   final Map<String, (int, DateTime)> _verifiedCache = {};
 
+  /// When each archive's record was last touched to mark it served, keyed
+  /// by record key. A record's modification time is its archive's
+  /// last-served time, which `pub_relay cache prune` evicts by; touching it
+  /// at most once per [_servedMarkInterval] keeps a hot archive from costing
+  /// a file write on every request.
+  final Map<String, DateTime> _servedMarkCache = {};
+
+  /// How stale a last-served time may get before a hit renews it.
+  static const Duration _servedMarkInterval = Duration(hours: 1);
+
   ArchiveCache(this.upstream, this._store, this._client, this._stats);
 
   CachePolicy get _policy => upstream.cache;
@@ -95,6 +106,7 @@ class ArchiveCache {
     final cached = await _validCached(package, version, key);
     if (cached != null) {
       _stats.archiveHits++;
+      _markServed(archiveRecordKey(upstream.id, package, version));
       return cached;
     }
     final joined = _downloads.isPending(key);
@@ -121,6 +133,63 @@ class ArchiveCache {
     return result;
   }
 
+  /// The hashes of [package]'s cached archives that were rebuilt from an
+  /// unpacked package (`pub_relay cache import-pub-cache`), by version.
+  ///
+  /// A rebuilt archive has the published files but not the published
+  /// bytes, so its SHA-256 differs from the listing's `archive_sha256`, and
+  /// `dart pub get` would reject it. The server puts these hashes in the
+  /// listings it serves instead. An index entry counts only while its
+  /// archive's record still says rebuilt with that hash, so an archive
+  /// re-downloaded or removed since is never misreported.
+  Future<Map<String, String>> rebuiltHashes(String package) async {
+    final Uint8List? index;
+    try {
+      index = await _store.readAll(rebuiltIndexKey(upstream.id, package));
+    } on BlobStoreException {
+      return const {};
+    }
+    if (index == null) return const {};
+    final Object? json;
+    try {
+      json = jsonDecode(utf8.decode(index));
+    } on FormatException {
+      return const {};
+    }
+    if (json is! Map) return const {};
+    final hashes = <String, String>{};
+    for (final MapEntry(:key, :value) in json.entries) {
+      if (key is! String || value is! String) continue;
+      final ArchiveRecord? record;
+      try {
+        record = ArchiveRecord.tryParse(
+          await _store.readAll(archiveRecordKey(upstream.id, package, key)),
+        );
+      } on BlobStoreException {
+        continue;
+      } on ArgumentError {
+        continue; // Not a version a key can be built from.
+      }
+      if (record != null && record.rebuilt && record.sha256 == value) {
+        hashes[key] = value;
+      }
+    }
+    return hashes;
+  }
+
+  /// Renews the last-served time of the archive whose record is [recordKey]
+  /// (see [_servedMarkCache]), in the background and best effort: a failure
+  /// only makes a later `cache prune` see the archive as older.
+  void _markServed(String recordKey) {
+    final now = DateTime.now();
+    final last = _servedMarkCache[recordKey];
+    if (last != null && now.difference(last) < _servedMarkInterval) return;
+    _servedMarkCache[recordKey] = now;
+    _store.touch(recordKey).catchError((Object e) {
+      _log.fine('Cannot mark $recordKey as served: $e');
+    });
+  }
+
   /// Whether a committed archive of [package] [version] exists (it is not
   /// verified here).
   Future<bool> contains(String package, String version) async =>
@@ -135,11 +204,11 @@ class ArchiveCache {
   ) async {
     final recordKey = archiveRecordKey(upstream.id, package, version);
     final BlobInfo? info;
-    final _ArchiveRecord? record;
+    final ArchiveRecord? record;
     try {
       info = await _store.stat(key);
       if (info == null) return null;
-      record = _ArchiveRecord.tryParse(await _store.readAll(recordKey));
+      record = ArchiveRecord.tryParse(await _store.readAll(recordKey));
     } on BlobStoreException catch (e) {
       _log.warning('Cannot read cached archive $key: $e');
       return null;
@@ -285,10 +354,12 @@ class ArchiveCache {
             recordKey,
             utf8.encode(
               jsonEncode(
-                _ArchiveRecord(
+                ArchiveRecord(
                   sha256: actual,
                   size: size,
                   publishedSha256: ref.sha256,
+                  package: package,
+                  version: version,
                 ).toJson(),
               ),
             ),
@@ -308,18 +379,38 @@ class ArchiveCache {
   }
 }
 
-/// The stored record of a cached archive.
-class _ArchiveRecord {
+/// The stored record of a cached archive (`<version>.json` beside the
+/// archive). Its modification time is the archive's last-served time (see
+/// [ArchiveCache]), which `pub_relay cache prune` evicts by.
+class ArchiveRecord {
   final String sha256;
   final int size;
 
   /// The hash the upstream published, when it published one.
   final String? publishedSha256;
 
-  _ArchiveRecord({
+  /// The package and version, recorded since 1.3.0. The key's file name
+  /// cannot always give the version back: a version with uppercase letters
+  /// is stored lowercased, with a hash suffix.
+  final String? package;
+  final String? version;
+
+  /// Whether the archive was rebuilt from an unpacked package (`pub_relay
+  /// cache import-pub-cache`) rather than downloaded: same files, other
+  /// bytes, so its [sha256] differs from [publishedSha256].
+  final bool rebuilt;
+
+  /// When the archive was cached, as recorded.
+  final DateTime? cachedAt;
+
+  ArchiveRecord({
     required this.sha256,
     required this.size,
     this.publishedSha256,
+    this.package,
+    this.version,
+    this.rebuilt = false,
+    this.cachedAt,
   });
 
   Map<String, Object?> toJson() => {
@@ -327,10 +418,14 @@ class _ArchiveRecord {
     'sha256': sha256,
     'size': size,
     'published_sha256': ?publishedSha256,
-    'cached_at': DateTime.now().toUtc().toIso8601String(),
+    'package': ?package,
+    'package_version': ?version,
+    if (rebuilt) 'rebuilt': true,
+    'cached_at': (cachedAt ?? DateTime.now()).toUtc().toIso8601String(),
   };
 
-  static _ArchiveRecord? tryParse(List<int>? bytes) {
+  /// Parses a record, or returns `null` when [bytes] is not one.
+  static ArchiveRecord? tryParse(List<int>? bytes) {
     if (bytes == null) return null;
     try {
       final json = jsonDecode(utf8.decode(bytes));
@@ -338,10 +433,14 @@ class _ArchiveRecord {
       final sha = json['sha256'];
       final size = json['size'];
       if (sha is! String || size is! int) return null;
-      return _ArchiveRecord(
+      return ArchiveRecord(
         sha256: sha,
         size: size,
         publishedSha256: json['published_sha256'] as String?,
+        package: json['package'] as String?,
+        version: json['package_version'] as String?,
+        rebuilt: json['rebuilt'] == true,
+        cachedAt: DateTime.tryParse('${json['cached_at']}'),
       );
     } catch (_) {
       return null;

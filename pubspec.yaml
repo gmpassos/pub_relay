@@ -4,7 +4,7 @@ description: >-
   Pub Repository Specification v2, relays pub.dev, OnePub and private hosted
   repositories side by side, and caches metadata and verified archives so CI
   builds download each package version only once.
-version: 1.2.2
+version: 1.3.0
 repository: https://github.com/gmpassos/pub_relay
 
 environment:

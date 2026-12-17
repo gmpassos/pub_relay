@@ -112,26 +112,42 @@ class PackageListing {
   /// public base URL is [routeBase] (absolute, ending with `/`).
   ///
   /// Only `archive_url` changes: hashes, pubspecs, retraction and
-  /// discontinuation fields are passed through untouched.
-  Map<String, Object?> rewritten(Uri routeBase) {
+  /// discontinuation fields are passed through untouched, except that a
+  /// version in [archiveHashes] (the relay serves an archive rebuilt from an
+  /// unpacked package for it, see `ArchiveCache.rebuiltHashes`) gets that
+  /// hash as its `archive_sha256`, when the listing publishes one.
+  Map<String, Object?> rewritten(
+    Uri routeBase, {
+    Map<String, String> archiveHashes = const {},
+  }) {
     final out = Map<String, Object?>.of(json);
     out['versions'] = [
       for (final entry in json['versions'] as List<Object?>)
-        _rewriteVersion(entry as Map<String, Object?>, routeBase),
+        _rewriteVersion(
+          entry as Map<String, Object?>,
+          routeBase,
+          archiveHashes,
+        ),
     ];
     final latest = json['latest'];
     if (latest is Map<String, Object?>) {
-      out['latest'] = _rewriteVersion(latest, routeBase);
+      out['latest'] = _rewriteVersion(latest, routeBase, archiveHashes);
     }
     return out;
   }
 
   /// One version's entry, rewritten like [rewritten], or `null` when the
   /// listing does not contain [version].
-  Map<String, Object?>? rewrittenVersion(String version, Uri routeBase) {
+  Map<String, Object?>? rewrittenVersion(
+    String version,
+    Uri routeBase, {
+    Map<String, String> archiveHashes = const {},
+  }) {
     for (final entry in json['versions'] as List<Object?>) {
       final map = entry as Map<String, Object?>;
-      if (map['version'] == version) return _rewriteVersion(map, routeBase);
+      if (map['version'] == version) {
+        return _rewriteVersion(map, routeBase, archiveHashes);
+      }
     }
     return null;
   }
@@ -139,14 +155,17 @@ class PackageListing {
   Map<String, Object?> _rewriteVersion(
     Map<String, Object?> entry,
     Uri routeBase,
-  ) => {
-    ...entry,
-    'archive_url': relayArchiveUrl(
-      routeBase,
-      package,
-      entry['version'] as String,
-    ).toString(),
-  };
+    Map<String, String> archiveHashes,
+  ) {
+    final version = entry['version'] as String;
+    final rebuiltHash = archiveHashes[version];
+    return {
+      ...entry,
+      'archive_url': relayArchiveUrl(routeBase, package, version).toString(),
+      if (rebuiltHash != null && entry.containsKey('archive_sha256'))
+        'archive_sha256': rebuiltHash,
+    };
+  }
 }
 
 /// The relay URL of [package] [version]'s archive under the route whose

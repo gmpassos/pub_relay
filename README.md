@@ -114,6 +114,11 @@ See the [API Documentation][api_doc] for embedding the relay
   login and restarts on failure. Its secrets go to a private
   `pub_relay.env`, never into the service definition. `pub_relay update`
   upgrades the relay and refreshes the service in one step.
+- **A manageable cache.** `pub_relay cache` shows, verifies, removes,
+  prunes (by age, versions kept or size), pre-warms from a `pubspec.lock`,
+  fills from the local pub cache, and exports or imports the cache as one
+  file. Archives are stored compressed exactly as published: several times
+  smaller than unpacked, and verifiable.
 - **Observable.**
   - `/-/health`, `/-/stats` (JSON) and `/-/metrics` (Prometheus).
   - Hit ratio, bandwidth saved, upstream latency, failures and cache size,
@@ -153,10 +158,10 @@ lib/
     ├── server/             # HTTP dispatch, routing, client auth, public URL, responses
     ├── pub/                # Pub API paths, listings and URL rewriting, semver
     ├── upstream/           # hosted upstream client: retries, timeouts, redirects
-    ├── cache/              # BlobStore (filesystem), metadata and archive caches
+    ├── cache/              # BlobStore (filesystem), metadata and archive caches, cache admin and lock
     ├── git/                # git runner, mirrors, smart-HTTP, git views, archive builder
     ├── stats/              # counters, latency histograms, Prometheus format
-    ├── cli/                # serve, check-config, stats, health, setup-client, service, update
+    ├── cli/                # serve, check-config, stats, health, setup-client, cache, service, update
     ├── update/             # installation detection, latest version, service targets
     └── util/               # in-flight dedup, semaphore, redactor, IP networks, home dir, env file
 ```
@@ -176,6 +181,8 @@ lib/
 - [Git repositories as hosted packages](#git-repositories-as-hosted-packages)
 - [Configuration reference](#configuration-reference)
 - [Caching behaviour](#caching-behaviour)
+  ([how it is stored](#how-the-cache-is-stored),
+  [managing it](#managing-the-cache))
 - [Authentication and security](#authentication-and-security)
 - [GitHub Actions and other CI](#github-actions-and-other-ci)
 - [Monitoring](#monitoring)
@@ -1216,10 +1223,12 @@ upstream request, and requests for different packages run in parallel, up to
 
 - Keep `cache.directory` on a persistent volume. Interrupted writes
   (`*.partial-*`) are cleaned up at startup.
-- The relay never evicts archives on its own. To reclaim space, stop it and
-  delete `<cache>/<id>/archives/` (or individual packages). It re-downloads
-  what is needed.
-- One cache directory must be used by one relay process at a time.
+- The relay never evicts archives on its own. Reclaim space with
+  [`pub_relay cache prune`](#managing-the-cache), or remove packages with
+  `pub_relay cache remove`. It re-downloads what is needed.
+- One cache directory serves one relay at a time. A running relay holds a
+  lock on it (`<cache>/.pub_relay.lock`); a second relay on the same cache
+  refuses to start.
 
 Every response carries `X-Pub-Relay-Cache` with one of `HIT`, `MISS`,
 `REVALIDATED` or `STALE`.
@@ -1239,10 +1248,12 @@ The cache is a plain directory tree, one subdirectory per upstream id:
 │   └── archives/
 │       └── http/
 │           ├── 1.2.2.tar.gz           # the archive, byte for byte as published
-│           └── 1.2.2.json             # its record: SHA-256, size, published hash
+│           └── 1.2.2.json             # its record: SHA-256, size, published hash;
+│                                      #   its modification time = last served
 ├── onepub/
 │   └── …                              # same layout, never shared with pub-dev
-└── .git-mirrors/                      # bare mirrors of relayed git repositories
+├── .git-mirrors/                      # bare mirrors of relayed git repositories
+└── .pub_relay.lock                    # held by the running relay
 ```
 
 - **Archives are kept as published.** Each version is the `.tar.gz` the
@@ -1298,6 +1309,69 @@ download anything. To pull packages through the relay again, remove the
 relay's entries from pub's own cache, such as
 `~/.pub-cache/hosted/<relay host>%58<port>/`, or run with a throwaway
 `PUB_CACHE=$(mktemp -d)`.
+
+### Managing the cache
+
+`pub_relay cache` inspects and maintains the cache directory. It selects
+the cache like `serve` does (`--config`, `--cache-dir` or the default
+location), and reads the configuration without its tokens, so a missing
+`token_env` variable doesn't stop it.
+
+```sh
+pub_relay cache info                    # where it is, what each upstream holds
+pub_relay cache list onepub             # cached versions, sizes, last served
+pub_relay cache verify --fix            # re-hash every archive; remove broken ones
+
+pub_relay cache remove pub-dev http@1.2.0     # one version (or `http` for all)
+pub_relay cache clear onepub --yes            # one upstream (or --all)
+pub_relay cache prune --older-than 90d        # not served for 90 days
+pub_relay cache prune --keep-versions 3       # newest 3 versions of each package
+pub_relay cache prune --max-size 5GB --dry-run
+pub_relay cache clean                   # leftovers only: never a valid archive
+
+pub_relay cache warm pubspec.lock --url http://127.0.0.1:8080   # pre-fetch
+pub_relay cache import-pub-cache onepub       # fill from ~/.pub-cache
+pub_relay cache export cache.bundle onepub    # one file, for another machine
+pub_relay cache import cache.bundle
+```
+
+| Command | What it does |
+|---|---|
+| `info [--json]` | The cache location and total size, whether a relay is using it, and per upstream: packages, archives (and how many are rebuilt), listings and the cached-date range. Also lists git mirrors, interrupted writes, and upstreams no longer in the configuration. |
+| `list [<upstream> [<package>]] [--json]` | Every cached archive with its size and last-served time. `--json` adds the SHA-256, the published hash and the cache date. |
+| `verify [<upstream>] [--fix]` | Re-hashes every archive against its record. It reports hash and size mismatches, and archives or records missing their pair, then exits 1. `--fix` deletes them; the relay downloads those again when asked. |
+| `remove <upstream> <package>[@<version>]...` | Deletes one version (archive and record), or a whole package with its listing and advisories. |
+| `clear (<upstream>... \| --all)` | Deletes everything cached for those upstreams; `--all` also deletes the git mirrors. It asks first, and `--yes` is required when there is no terminal. |
+| `prune [<upstream>] …` | Evicts archives by policy. `--older-than <duration>` evicts those not served for that long. `--keep-versions <n>` keeps the newest *n* versions of each package. `--max-size <size>` evicts the least recently served until the archives fit. The options combine, and `--dry-run` only lists what would go. |
+| `clean [--listing-age 30d]` | Removes interrupted writes, records and archives missing their pair, and listings not fetched for `--listing-age`. It never touches a valid archive. A listing past its TTL is kept: the relay revalidates it cheaply. |
+| `warm <pubspec.lock>... [--url <relay>]` | Asks a running relay for every hosted package of the lockfiles, ahead of the builds that need them. It reports a hit, miss or failure for each package. A lockfile entry pointing at the relay's URL or at a configured upstream's URL is found under its route. |
+| `import-pub-cache <upstream> [--package <name>]...` | Fills an upstream's cache from the packages already unpacked in `~/.pub-cache` (`--pub-cache`, `--from` to pick the source), so they need no download. See below. |
+| `export <file> [<upstream>...]` | Writes the upstreams' caches to one bundle file. It is a tar of the cache files plus a manifest; the archives are already compressed. Git mirrors aren't included. |
+| `import <file> [--overwrite]` | Loads a bundle. Every archive is checked against its record before it is written, and entries already cached are kept. An upstream id cached here for another URL is refused. |
+
+**A running relay is respected.**
+- `serve` holds the cache lock.
+- `verify --fix`, `remove`, `clear`, `prune`, `clean`, `import-pub-cache` and `import` change the cache, so they refuse to run while a relay holds the lock. `--force` overrides that.
+- `info`, `list`, `export` and the dry runs only read the cache.
+- `warm` goes through the running relay.
+
+**Last served.**
+- A cache hit renews the archive record's modification time, at most once an hour.
+- That time is what `list` shows and what `prune --older-than` and `prune --max-size` go by.
+
+**Rebuilt archives** (`import-pub-cache`):
+- pub keeps packages unpacked and only remembers the original archive's
+  hash, so the relay rebuilds each archive from the unpacked files.
+- The rebuild always produces the same bytes from the same files, but not
+  the upstream's bytes. So the SHA-256 differs from the published one.
+- The record marks the archive as rebuilt and keeps the published hash. The
+  relay serves the rebuilt hash in its listings, so `dart pub get` accepts
+  the archive.
+- A `pubspec.lock` that recorded the published hash gets a one-time
+  content-hash warning, and pub updates it.
+- It is meant for filling a cache when an upstream is unreachable (offline,
+  or over a download quota). `remove` the rebuilt versions to get the
+  originals again.
 
 ## Authentication and security
 

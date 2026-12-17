@@ -66,6 +66,7 @@ RelayConfig loadRelayConfig(
   ConfigOverrides overrides = const ConfigOverrides(),
   Map<String, String>? environment,
   String? defaultCacheDirectory,
+  bool resolveSecrets = true,
 }) {
   if (!file.existsSync()) {
     throw ConfigException(['configuration file not found: ${file.path}']);
@@ -77,6 +78,7 @@ RelayConfig loadRelayConfig(
     overrides: overrides,
     environment: environment,
     defaultCacheDirectory: defaultCacheDirectory,
+    resolveSecrets: resolveSecrets,
   );
 }
 
@@ -92,6 +94,11 @@ RelayConfig loadRelayConfig(
 /// [baseDirectory]. The CLI passes `<pub_relay home>/cache` for the
 /// configuration in the pub_relay home directory, and when there is no
 /// configuration file at all.
+///
+/// With [resolveSecrets] `false`, tokens are not read: every secret is a
+/// placeholder that must not be used. That is for commands that need the
+/// layout of a configuration but no credentials (`pub_relay cache`), so a
+/// token that is missing on this machine does not stop them.
 RelayConfig parseRelayConfig(
   String yamlText, {
   Uri? sourceUrl,
@@ -99,6 +106,7 @@ RelayConfig parseRelayConfig(
   ConfigOverrides overrides = const ConfigOverrides(),
   Map<String, String>? environment,
   String? defaultCacheDirectory,
+  bool resolveSecrets = true,
 }) {
   Object? document;
   try {
@@ -112,6 +120,7 @@ RelayConfig parseRelayConfig(
     environment: environment ?? Platform.environment,
     baseDirectory: baseDirectory ?? Directory.current.path,
     defaultCacheDirectory: defaultCacheDirectory,
+    resolveSecrets: resolveSecrets,
   );
   final config = parser.parse(document, overrides);
   if (parser.problems.isNotEmpty) throw ConfigException(parser.problems);
@@ -136,6 +145,9 @@ class _ConfigParser {
   /// [parseRelayConfig]).
   final String? defaultCacheDirectory;
 
+  /// Whether tokens are read (see [parseRelayConfig]).
+  final bool resolveSecrets;
+
   final List<String> problems = [];
 
   /// Set from `security.allow_inline_secrets` before any secret is read.
@@ -145,7 +157,15 @@ class _ConfigParser {
     required this.environment,
     required this.baseDirectory,
     this.defaultCacheDirectory,
+    this.resolveSecrets = true,
   });
+
+  /// The placeholder every secret becomes when [resolveSecrets] is off.
+  /// Long enough for the client-token length check.
+  static const Secret _unresolvedSecret = Secret(
+    'unresolved-secret-placeholder',
+    source: 'not resolved',
+  );
 
   RelayConfig? parse(Object? document, ConfigOverrides overrides) {
     final root = document == null ? <Object?, Object?>{} : _map(document, '');
@@ -1169,6 +1189,7 @@ class _ConfigParser {
   /// `token` from [map]. Values are trimmed, so a file with a trailing
   /// newline works.
   Secret? _secret(Map<Object?, Object?> map, String path) {
+    if (!resolveSecrets) return _unresolvedSecret;
     final present = _secretKeys.where(map.containsKey).toList();
     if (present.length != 1) {
       problems.add(
@@ -1232,6 +1253,7 @@ class _ConfigParser {
   /// The token is read when the configuration is loaded, so a relay picks up
   /// a new login when it restarts.
   Secret? _storedToken(Map<Object?, Object?> map, String path, Uri? url) {
+    if (!resolveSecrets) return _unresolvedSecret;
     final others = _secretKeys.where(map.containsKey).toList();
     if (others.isNotEmpty) {
       problems.add('$path: use only one of token_from, ${others.join(', ')}');

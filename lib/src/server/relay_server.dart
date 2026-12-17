@@ -624,7 +624,10 @@ class PubRelayServer {
       request,
       upstream,
       result,
-      result.listing!.rewritten(routeBase),
+      result.listing!.rewritten(
+        routeBase,
+        archiveHashes: await upstream.archives.rebuiltHashes(package),
+      ),
       routeBase,
     );
     return _label(result.outcome);
@@ -643,8 +646,13 @@ class PubRelayServer {
       revalidate: upstream.isPassthrough,
       clientAuthorization: forwardedAuthorization,
     );
+    final archiveHashes = await upstream.archives.rebuiltHashes(package);
     var entry = result.found
-        ? result.listing!.rewrittenVersion(version, routeBase)
+        ? result.listing!.rewrittenVersion(
+            version,
+            routeBase,
+            archiveHashes: archiveHashes,
+          )
         : null;
     if (entry == null && result.outcome == CacheOutcome.hit) {
       // Possibly published after the listing was cached: check upstream.
@@ -656,7 +664,11 @@ class PubRelayServer {
         record: false,
       );
       entry = result.found
-          ? result.listing!.rewrittenVersion(version, routeBase)
+          ? result.listing!.rewrittenVersion(
+              version,
+              routeBase,
+              archiveHashes: archiveHashes,
+            )
           : null;
     }
     if (entry == null) {

@@ -8,6 +8,7 @@
 /// <upstream>/advisories/<package>.json            security advisories
 /// <upstream>/archives/<package>/<version>.json    archive record (hash, size)
 /// <upstream>/archives/<package>/<version>.tar.gz  archive
+/// <upstream>/archives/<package>/rebuilt.json      rebuilt archives' hashes
 /// ```
 library;
 
@@ -34,6 +35,12 @@ String archiveKey(String upstreamId, String package, String version) =>
 /// [version].
 String archiveRecordKey(String upstreamId, String package, String version) =>
     '$upstreamId/archives/$package/${_versionSegment(version)}.json';
+
+/// Key of the index of [package]'s rebuilt archives (`pub_relay cache
+/// import-pub-cache`): a JSON object of version to SHA-256. A version never reads
+/// `rebuilt`, so the key cannot clash with a version's record.
+String rebuiltIndexKey(String upstreamId, String package) =>
+    '$upstreamId/archives/$package/rebuilt.json';
 
 /// The key segment for [version]. Versions are case-sensitive
 /// (`1.0.0-Beta` and `1.0.0-beta` are different versions) but filesystems
