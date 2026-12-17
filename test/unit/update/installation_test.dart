@@ -55,6 +55,41 @@ void main() {
         ..createSync(recursive: true)
         ..writeAsStringSync(content);
 
+  test('the running test process is no installation', () {
+    expect(detectInstallation(), isNull);
+  });
+
+  test('defaultPubCache: PUB_CACHE, else the platform default', () {
+    expect(defaultPubCache(environment: {'PUB_CACHE': '/pc'}), '/pc');
+    final fallback = defaultPubCache(
+      environment: {'HOME': '/h', 'LOCALAPPDATA': r'C:\L'},
+    );
+    expect(
+      fallback,
+      Platform.isWindows
+          ? p.join(r'C:\L', 'Pub', 'Cache')
+          : p.join('/h', '.pub-cache'),
+    );
+  });
+
+  test('Installation.toString', () {
+    expect(
+      Installation(
+        package: 'pub_relay',
+        method: InstallMethod.pubGlobal,
+        source: const HostedSource('https://pub.dev'),
+        version: '1.1.0',
+        root: '/r',
+      ).toString(),
+      'pub_relay 1.1.0 via dart pub global activate (pub.dev)',
+    );
+    expect(
+      const GitSource('https://x/r.git', ref: 'main', path: 'pkg').toString(),
+      'git https://x/r.git @ main (pkg)',
+    );
+    expect(const PathSource('/src').toString(), 'local path /src');
+  });
+
   group('detectInstallation', () {
     test('dart pub global activate, from pub.dev', () {
       touch('pub-cache/global_packages/pub_relay/pubspec.lock', _hostedLock);

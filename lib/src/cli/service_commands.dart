@@ -369,13 +369,6 @@ Future<int> _runService(
   } on svc.ServiceNotFoundException {
     context.err.writeln(_notInstalledMessage(context));
     return ExitCodes.failure;
-  } on svc.ServiceAlreadyInstalledException {
-    context.err.writeln(
-      'The "$serviceName" service is already installed. Use --force to '
-      'replace it, `pub_relay service reinstall` to refresh it, or '
-      '`pub_relay service reconfigure` to change its options.',
-    );
-    return ExitCodes.failure;
   } on svc.PermissionDeniedException catch (e) {
     context.err.writeln('${e.message} (try again with sudo/Administrator)');
     return ExitCodes.failure;

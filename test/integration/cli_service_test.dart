@@ -8,6 +8,7 @@ import 'package:dart_service_manager/dart_service_manager.dart' as svc;
 import 'package:path/path.dart' as p;
 import 'package:pub_relay/src/cli/cli.dart';
 import 'package:pub_relay/src/update/installation.dart';
+import 'package:pub_relay/src/version.dart';
 import 'package:test/test.dart';
 
 import '../support/fake_service_manager.dart';
@@ -596,6 +597,137 @@ routes:
     expect(File('$log.1').lengthSync(), 10 * 1024 * 1024 + 1);
   });
 
+  group('production defaults', () {
+    test('the default update processes run real commands', () async {
+      const processes = UpdateProcesses();
+      expect(
+        await processes.runInherited([
+          Platform.resolvedExecutable,
+          '--version',
+        ]),
+        0,
+      );
+      expect(
+        await processes.versionOf([
+          Platform.resolvedExecutable,
+          p.join('bin', 'pub_relay.dart'),
+        ]),
+        pubRelayVersion,
+      );
+      expect(await processes.versionOf(['/no/such/pub_relay']), isNull);
+      expect(await processes.isElevated(), isA<bool>());
+      expect(processes.hasTerminal(), isA<bool>());
+    });
+
+    test('the default service manager answers status', () async {
+      // Read-only: the real registry of this user, and the OS definition.
+      final out = StringBuffer();
+      final code = await runCli(
+        ['service', 'status'],
+        out: out,
+        err: StringBuffer(),
+        environment: {'PUB_RELAY_HOME': home},
+      );
+      expect(code, 0);
+      expect('$out', startsWith('relay: '));
+    });
+  });
+
+  group('service failures and details', () {
+    test('OS service manager errors become messages', () async {
+      driver.failure = const svc.PermissionDeniedException('no rights');
+      var (code, _, err) = await run(['service', 'install', '--wait', '0s']);
+      expect(code, ExitCodes.failure);
+      expect(err, contains('no rights (try again with sudo/Administrator)'));
+
+      driver.failure = const svc.ServiceStartException('start failed');
+      (code, _, err) = await run(['service', 'install', '--wait', '0s']);
+      expect(code, ExitCodes.failure);
+      expect(err.trim(), 'start failed');
+
+      driver.failure = const FileSystemException('disk full', '/x/y');
+      (code, _, err) = await run(['service', 'install', '--wait', '0s']);
+      expect(code, ExitCodes.failure);
+      expect(err.trim(), '/x/y: disk full');
+    });
+
+    test('info names the journal on Linux', () async {
+      driver.platformName = 'linux';
+      await run(['service', 'install', '--wait', '0s']);
+      final (_, out, _) = await run(['service', 'info']);
+      expect(out, contains('journalctl --user -u dart_pub_relay_relay'));
+    }, testOn: '!mac-os');
+
+    test('reports healthy when the relay answers', () async {
+      final stop = Completer<void>();
+      final started = Completer<int>();
+      final serving = runCli(
+        ['serve', '--host', '127.0.0.1', '--port', '0'],
+        out: StringBuffer(),
+        err: StringBuffer(),
+        environment: {'PUB_RELAY_HOME': p.join(dir.path, 'serving')},
+        onServerStarted: (server) => started.complete(server.port),
+        stopSignal: stop.future,
+      );
+      final port = await started.future;
+      final (code, out, err) = await run([
+        'service',
+        'install',
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '$port',
+        '--wait',
+        '5s',
+      ]);
+      stop.complete();
+      await serving;
+      expect(code, 0, reason: err);
+      expect(out, contains('Healthy at http://127.0.0.1:$port/'));
+    });
+
+    test('every subcommand has help', () async {
+      // `args` prints help with print(), outside the captured sinks, so
+      // only the exit code is checked; this renders each usage text.
+      for (final command in [
+        ['service', 'install'],
+        ['service', 'reinstall'],
+        ['service', 'reconfigure'],
+        ['service', 'uninstall'],
+        ['service', 'info'],
+        ['service', 'status'],
+        ['service', 'start'],
+        ['service', 'stop'],
+        ['service', 'restart'],
+        ['update'],
+      ]) {
+        final (code, _, _) = await run([...command, '--help']);
+        expect(code, 0, reason: command.join(' '));
+      }
+    });
+
+    test('an unreadable env file is a warning', () async {
+      Directory(home).createSync(recursive: true);
+      File(envFile()).writeAsStringSync('A=1\n');
+      await Process.run('chmod', ['000', envFile()]);
+      addTearDown(() => Process.run('chmod', ['600', envFile()]));
+      final (code, _, err) = await run(['check-config']);
+      expect(code, 0);
+      expect(err, contains('warning: cannot read'));
+    }, testOn: '!windows');
+
+    test('serve --log-file that cannot be opened', () async {
+      final blocker = File(p.join(dir.path, 'a-file'))..writeAsStringSync('');
+      final (code, _, err) = await run([
+        'serve',
+        '--log-file',
+        p.join(blocker.path, 'relay.log'),
+      ]);
+      expect(code, ExitCodes.config);
+      expect(err, contains('Cannot open log file'));
+    });
+  });
+
   test('serve --log-file records a configuration that fails', () async {
     final log = p.join(dir.path, 'logs', 'relay.log');
     Directory(home).createSync(recursive: true);
@@ -865,6 +997,61 @@ routes:
         expect(code, 0);
         expect(out, contains('could not be located'));
       });
+    });
+
+    test('refuses sudo on another user\'s installation', () async {
+      final (code, _, err) = await run(
+        ['update', '--check'],
+        environment: {'SUDO_USER': 'alice'},
+        detectInstall: () => Installation(
+          package: 'pub_relay',
+          method: InstallMethod.pubGlobal,
+          source: const HostedSource('https://pub.dev'),
+          version: '1.0.0',
+          root: '/home/alice/.pub-cache/global_packages/pub_relay',
+        ),
+      );
+      expect(code, ExitCodes.usage);
+      expect(err, contains('without sudo'));
+    }, testOn: '!windows');
+
+    test('a git installation reinstalls from its source', () async {
+      final (code, out, _) = await run(
+        ['update', '--check'],
+        detectInstall: () =>
+            installation(source: const GitSource('https://x.example/r.git')),
+      );
+      expect(code, 0);
+      expect(out, contains('no version list'));
+      expect(out, contains('reinstall from its source'));
+    });
+
+    test('a dart install update runs dart install', () async {
+      final (code, out, err) = await run(
+        ['update', '--dry-run'],
+        detectInstall: () => Installation(
+          package: 'pub_relay',
+          method: InstallMethod.dartInstall,
+          source: const HostedSource('https://pub.dev'),
+          version: '1.0.0',
+          root: dir.path,
+        ),
+        latestVersion: (_, _) async => '9.9.9',
+      );
+      expect(code, 0, reason: err);
+      expect(out, contains(' install pub_relay'));
+    });
+
+    test('--refresh-services warns about a log it cannot write', () async {
+      await run(['service', 'install', '--wait', '0s']);
+      final (code, _, err) = await run([
+        'update',
+        '--refresh-services',
+        '--log',
+        p.join(dir.path, 'missing', 'dir', 'update.log'),
+      ]);
+      expect(code, 0);
+      expect(err, contains('warning: cannot write'));
     });
 
     test('--refresh-services without a service fails', () async {

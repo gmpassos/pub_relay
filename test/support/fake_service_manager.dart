@@ -18,8 +18,14 @@ class FakeServiceDriver implements svc.PlatformServiceDriver {
   /// The last descriptor installed, by qualified name.
   final Map<String, svc.ServiceDescriptor> installed = {};
 
+  /// The platform reported (`linux` makes `service info` name the journal).
+  String platformName = 'fake';
+
+  /// When set, [install] and [start] throw it, as a failing OS would.
+  Object? failure;
+
   @override
-  String get platform => 'fake';
+  String get platform => platformName;
 
   @override
   bool get supportsPauseResume => false;
@@ -40,6 +46,7 @@ class FakeServiceDriver implements svc.PlatformServiceDriver {
 
   @override
   Future<void> install(svc.ServiceDescriptor service) async {
+    if (failure case final Object error) throw error;
     _record('install', service);
     installed[service.qualifiedName] = service;
     statuses[service.qualifiedName] = svc.ServiceStatus.stopped;
@@ -54,6 +61,7 @@ class FakeServiceDriver implements svc.PlatformServiceDriver {
 
   @override
   Future<void> start(svc.ServiceDescriptor service) async {
+    if (failure case final Object error) throw error;
     _record('start', service);
     statuses[service.qualifiedName] = svc.ServiceStatus.running;
   }

@@ -96,6 +96,13 @@ void main() {
       expect(readEnvFile(path)!.malformedLines, [6]);
     });
 
+    test('restrictToOwner reports a file it cannot restrict', () async {
+      await expectLater(
+        restrictToOwner(p.join(dir.path, 'missing')),
+        throwsA(isA<FileSystemException>()),
+      );
+    });
+
     test('replaces every assignment of a name, not only the first', () async {
       File(path)
         ..createSync(recursive: true)
