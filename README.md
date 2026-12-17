@@ -239,7 +239,9 @@ dart pub get
 ### 2. pub.dev plus OnePub
 
 pub.dev stays on `/`, and OnePub gets its own prefix. The relay holds a
-OnePub CI token, so clients never see it.
+OnePub CI token, so clients never see it. On a machine with an `onepub
+login`, replace `url` and `token_env` with `token_from: onepub` (see
+[below](#use-the-onepub-login-of-the-machine)).
 
 ```yaml
 upstreams:
@@ -897,6 +899,51 @@ routes:            # optional; without it, non-default upstreams get /<id>/
 3. Change the `hosted:` URLs of OnePub dependencies to
    `https://<relay>/onepub/` (see above).
 
+### Use the `onepub login` of the machine
+
+On a machine where someone ran `onepub login`, the relay can use that login
+instead of a token of its own:
+
+```yaml
+upstreams:
+  - id: onepub
+    auth:
+      token_from: onepub     # url and token from `onepub login`
+```
+
+- **What `onepub login` leaves:**
+  - `~/.onepub/onepub.yaml` (`$ONEPUB_PATH` when set) records the OnePub
+    server and the organisation, but no token.
+  - The token goes into pub's token store, exactly as `dart pub token add`
+    would. That store is `pub-tokens.json` in Dart's configuration
+    directory: `~/Library/Application Support/dart` on macOS,
+    `~/.config/dart` (or `$XDG_CONFIG_HOME/dart`) on Linux, and
+    `%APPDATA%\dart` on Windows.
+- **What the relay reads.**
+  - With `token_from: onepub` it reads both files.
+  - When `url` is left out, the url is the logged-in organisation's
+    `https://onepub.dev/api/<org-id>/`, so the organisation id never appears
+    in the configuration.
+  - With a `url`, the token stored for that url is used.
+- **`token_from: dart_pub`** reads the token `dart pub token add <url>`
+  stored for the upstream's `url`, for any hosted repository. A credential
+  stored as an environment variable (`dart pub token add --env-var`) is read
+  from that variable.
+- **When it is read.** The token is read when the relay starts, never
+  copied, and redacted from logs like every other secret. After a new
+  `onepub login`, restart the relay (`pub_relay service restart`).
+- **Another organisation.** With the url left out, logging into another
+  organisation changes the upstream's url. The relay then refuses to start
+  rather than mix the two organisations' cached packages. Give the upstream a
+  new `id` (one cache per organisation), or delete its directory in the
+  cache.
+- **As a service.** A user service (`pub_relay service install`) is given
+  the installing user's `HOME`, `XDG_CONFIG_HOME`, `APPDATA` and
+  `ONEPUB_PATH`, so it finds the same login. A service installed by 1.1.0
+  gets them at its next `pub_relay service reinstall` or `pub_relay update`.
+  A `--system` service runs as root, which has no `onepub login`; use
+  `token_env` or `token_file` there.
+
 A complete example with pub.dev, OnePub and a private repository using
 passthrough is in [`example/pub_relay.yaml`](example/pub_relay.yaml).
 
@@ -1094,6 +1141,7 @@ typo is caught rather than silently ignored.
 | `upstreams[].allowed_hosts` | URL host (+ pub.dev hosts) | Extra hosts that archives or redirects may use. `*.example.com` covers subdomains. |
 | `upstreams[].auth.mode` | `none` | `none`, `token` or `passthrough`. |
 | `upstreams[].auth.token_env` / `token_file` | none | The relay's token for `token` mode. |
+| `upstreams[].auth.token_from` | none | `onepub`: the token of this machine's `onepub login` (`url` may then be left out). `dart_pub`: the token `dart pub token add <url>` stored. See [Use the `onepub login` of the machine](#use-the-onepub-login-of-the-machine). |
 | `upstreams[].auth.auth_cache_ttl` | `60s` | How long, in passthrough mode, an upstream "yes" for a credential and package is reused. |
 | `upstreams[].cache.*` | `cache.*` | Per-upstream overrides of the cache policy. |
 | `upstreams[].timeouts.connect/response/idle` | `10s/30s/30s` | Time to connect, time to response headers, and longest stall between body chunks. |

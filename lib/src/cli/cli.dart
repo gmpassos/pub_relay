@@ -22,6 +22,7 @@ import '../update/installation.dart';
 import '../update/latest_version.dart';
 import '../update/service_targets.dart';
 import '../util/env_file.dart';
+import '../util/onepub_login.dart' show onepubPathEnvVar;
 import '../util/redactor.dart';
 import '../util/user_home.dart';
 import '../version.dart';

@@ -368,6 +368,7 @@ class _UpdateCommand extends Command<int> {
     try {
       final (:descriptor, :status) = await _installedServiceForThisExecutable(
         manager,
+        context,
       );
       final wasRunning = status == svc.ServiceStatus.running;
       await manager.reinstall(descriptor, startNow: wasRunning);
