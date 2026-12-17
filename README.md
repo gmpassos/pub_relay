@@ -1425,8 +1425,9 @@ Anything else needs a client token.
   network. The startup output then says `Client auth: NONE: anyone who can
   reach … can use it`, and a warning is logged. Your `token`-mode upstreams,
   such as a OnePub route, are then readable by all of them.
-- **A relay whose every upstream uses passthrough needs no relay token.**
-  Each client's own upstream credential is checked for every package.
+- **A relay whose every upstream and git source uses passthrough needs no
+  relay token.** Each client's own upstream credential is checked for every
+  package.
 
 **Relay tokens** protect the relay itself:
 

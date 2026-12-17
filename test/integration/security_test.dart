@@ -4,7 +4,9 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:logging/logging.dart';
 import 'package:path/path.dart' as p;
+import 'package:pub_relay/pub_relay.dart';
 
 import 'package:test/test.dart';
 
@@ -492,6 +494,40 @@ security:
         );
         expect(response.status, 403);
       },
+    );
+  });
+
+  test('a relay open to others warns when it starts', () async {
+    final records = <String>[];
+    final subscription = Logger.root.onRecord.listen(
+      (r) => records.add('${r.level.name} ${r.message}'),
+    );
+    addTearDown(subscription.cancel);
+    final config = parseRelayConfig(
+      '''
+server:
+  host: 127.0.0.1
+  port: 0
+  trust_proxy_headers: true
+upstreams:
+${upstreamYaml('main', public.url)}
+auth:
+  required: false
+''',
+      overrides: ConfigOverrides(
+        cacheDirectory: p.join(Directory.systemTemp.path, 'unused'),
+      ),
+    );
+    final cache = await Directory.systemTemp.createTemp('pub_relay_warn_');
+    addTearDown(() => cache.delete(recursive: true));
+    final server = await PubRelayServer.start(
+      config,
+      store: FileSystemBlobStore(cache.path),
+    );
+    await server.close();
+    expect(
+      records,
+      contains(startsWith('WARNING Client auth is off on 127.0.0.1:0')),
     );
   });
 

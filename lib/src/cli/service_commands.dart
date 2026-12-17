@@ -374,6 +374,51 @@ svc.ServiceDescriptor _descriptorForThisExecutable(
   restart: svc.RestartPolicy.always,
 );
 
+/// Why the service [descriptor] would not start with this pub_relay, or
+/// `null` when its configuration is valid.
+///
+/// The recorded `serve` options are loaded against the environment the
+/// service runs with (its env file and recorded variables), as the service
+/// itself will load them. A refresh after an upgrade checks this first: a
+/// configuration the new version refuses (2.0.0 requires tokens on a relay
+/// others can reach) would otherwise be restarted into a crash loop.
+///
+/// [captured] are `--env` values about to be stored in the env file: they
+/// count, since they may be what makes the configuration valid.
+String? _configProblemOf(
+  svc.ServiceDescriptor descriptor,
+  _CliContext context, {
+  Map<String, String> captured = const {},
+}) {
+  final parser = ArgParser();
+  _addConfigOptions(parser);
+  final options = _mergeRecordedOptions(
+    parser.parse(const []),
+    descriptor.commandArguments,
+  );
+  final home = descriptor.environment[pubRelayHomeEnvVar];
+  EnvFile? envFile;
+  if (home != null) {
+    try {
+      envFile = readEnvFile(envFilePath(home));
+    } on FileSystemException {
+      envFile = null;
+    }
+  }
+  final problems = StringBuffer();
+  final loaded = _loadConfig(
+    options,
+    context,
+    environment: {
+      ...?envFile?.values,
+      ...captured,
+      ...descriptor.environment,
+    },
+    err: problems,
+  );
+  return loaded == null ? problems.toString().trim() : null;
+}
+
 /// The installed service rebuilt for this executable (see
 /// [_descriptorForThisExecutable]), and its live status.
 ///
@@ -685,6 +730,22 @@ class _ServiceReinstallCommand extends Command<int> {
         descriptor = _descriptorForThisExecutable(installed, context);
         captured = values;
         envFile = home == null ? '' : envFilePath(home);
+        // Recorded by an older pub_relay: check it still starts with this
+        // one (a refused configuration would crash-loop as a service).
+        final problem = _configProblemOf(
+          descriptor,
+          context,
+          captured: captured,
+        );
+        if (problem != null) {
+          context.err.writeln(
+            'The service\'s recorded configuration is not valid for '
+            'pub_relay $pubRelayVersion, so it would fail to start:\n'
+            '$problem\nFix it, or pass options to replace the recorded '
+            'ones (e.g. `--host 127.0.0.1`).',
+          );
+          return ExitCodes.config;
+        }
       }
       if (args['dry-run'] as bool) {
         context.out.writeln(manager.renderDefinition(descriptor));

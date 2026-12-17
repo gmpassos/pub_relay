@@ -1154,15 +1154,24 @@ class _ConfigParser {
       }
     }
 
+    // Whether every hosted upstream and every git source checks each
+    // client's own credential (passthrough): then the upstreams, not relay
+    // tokens, decide who may read what. Git views use their source's auth.
+    final allPassthrough =
+        upstreams.values.every(
+          (u) => u.auth.mode == UpstreamAuthMode.passthrough,
+        ) &&
+        _gitSources.values.every(
+          (s) => s.auth.mode == UpstreamAuthMode.passthrough,
+        );
     // Secure by default: a relay that others can reach needs a client token
     // unless `auth.required: false` deliberately opens it. Only a
-    // local-only relay is open by default.
-    final requiredByDefault = tokens.isNotEmpty || !server.localOnly;
+    // local-only relay is open by default. A passthrough-only relay is not
+    // made to require relay tokens it has none of: its upstreams decide.
+    final requiredByDefault =
+        tokens.isNotEmpty || (!server.localOnly && !allPassthrough);
     final authRequired = _bool(auth, 'required', 'auth', requiredByDefault);
     if (authRequired && tokens.isEmpty) {
-      final allPassthrough = upstreams.values.every(
-        (u) => u.auth.mode == UpstreamAuthMode.passthrough,
-      );
       if (auth.containsKey('required')) {
         if (!allPassthrough) {
           problems.add(
@@ -1171,13 +1180,11 @@ class _ConfigParser {
           );
         }
       } else if (resolveSecrets &&
-          !allPassthrough &&
           // An invalid host is already reported; it is not an exposure.
           _isListenHost(server.host)) {
-        // Exempt: a relay whose every upstream is passthrough, where each
-        // client's own upstream credential is checked; and the `pub_relay
-        // cache` commands (resolveSecrets: false), which serve nothing and
-        // must open a cache whose configuration is not yet servable.
+        // The `pub_relay cache` commands (resolveSecrets: false) are exempt:
+        // they serve nothing, and must open a cache whose configuration is
+        // not yet servable.
         problems.add(
           'auth.tokens: ${_exposure(server)} makes this relay reachable by '
           'others, so clients need a token, but auth.tokens is empty. Add '

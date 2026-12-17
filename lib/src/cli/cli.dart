@@ -472,15 +472,16 @@ String _describeClientAuth(RelayConfig config) {
 }
 
 /// Where clients reach [server]: its public URL, else its listen address.
-String _reachableAt(ServerConfig server) =>
-    server.publicUrl?.toString() ??
-    'http://${server.host.contains(':') ? '[${server.host}]' : server.host}'
-        ':${server.port}/';
-
-/// Whether [config] lets anyone who can reach it use it, although it is
-/// not local-only (the deliberate `auth.required: false`).
-bool _openToOthers(RelayConfig config) =>
-    !config.security.authRequired && !config.server.localOnly;
+/// A wildcard address is no address anyone reaches: it means every one of
+/// this machine's, which is what is said.
+String _reachableAt(ServerConfig server) {
+  if (server.publicUrl case final Uri url) return url.toString();
+  if (server.host == '0.0.0.0' || server.host == '::') {
+    return 'any address of this machine on port ${server.port}';
+  }
+  final host = server.host.contains(':') ? '[${server.host}]' : server.host;
+  return 'http://$host:${server.port}/';
+}
 
 /// Describes the configuration (shared by the startup banner and
 /// `check-config`).
@@ -653,14 +654,6 @@ class _ServeCommand extends Command<int> {
         source: loaded.source,
         envFile: context.envFile,
       );
-      if (_openToOthers(config)) {
-        // Also as a log record, so it reaches --log-file and log collectors.
-        Logger('pub_relay').warning(
-          'Client auth is off (auth.required: false): anyone who can reach '
-          '${_reachableAt(config.server)} can use this relay, including its '
-          'token-mode upstreams.',
-        );
-      }
 
       // One relay per cache: the lock also tells `pub_relay cache` commands
       // that change the cache to stay away while this relay runs.

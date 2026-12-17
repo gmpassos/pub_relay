@@ -19,14 +19,20 @@
 - An installed service that relied on the old default now listens on
   loopback only. Run `pub_relay service reconfigure --host 0.0.0.0` after
   configuring a token.
+- `pub_relay update` and `service reinstall` check the service's recorded
+  configuration with the new version first. One it would refuse (a
+  reachable relay without tokens) is not restarted into a crash loop: they
+  say what to fix instead.
 
 ### Changed
 
 - The startup output and `check-config` say `Client auth: none (local
   only)` for an open local relay, and `NONE: anyone who can reach … can use
   it` for an opted-out one.
-- A relay whose every upstream uses passthrough needs no relay token, since
-  each client's upstream credential is checked.
+- A relay whose every upstream and git source uses passthrough needs no
+  relay token, since each client's upstream credential is checked.
+- `PubRelayServer.start` logs a warning when a relay others can reach has
+  client auth off, also for a configuration built in code.
 
 ## 1.3.0
 

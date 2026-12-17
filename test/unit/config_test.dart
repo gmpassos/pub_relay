@@ -293,8 +293,34 @@ upstreams:
     auth:
       mode: passthrough
 ''');
-      expect(config.security.authRequired, isTrue);
+      // Its upstream decides: relay tokens it has none of are not demanded
+      // (that would also lock everyone out of /-/client-config).
+      expect(config.security.authRequired, isFalse);
       expect(config.security.tokens, isEmpty);
+
+      // A token-mode git source is not passthrough: it needs relay tokens.
+      expect(
+        problemsOf(
+          '''
+server:
+  host: 0.0.0.0
+upstreams:
+  - id: private
+    url: https://pub.example.com/
+    auth:
+      mode: passthrough
+git:
+  sources:
+    - id: gh
+      url: https://github.com
+      repositories: [acme/*]
+      auth:
+        token_env: GITHUB_TOKEN
+''',
+          env: const {'GITHUB_TOKEN': 'gh-token-0123456789'},
+        ),
+        [startsWith('auth.tokens: server.host 0.0.0.0')],
+      );
     });
 
     test('the cache commands load such a configuration anyway', () {

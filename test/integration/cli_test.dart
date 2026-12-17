@@ -417,8 +417,8 @@ auth:
       expect(
         out,
         contains(
-          'Client auth: NONE: anyone who can reach http://0.0.0.0:8080/ '
-          'can use it',
+          'Client auth: NONE: anyone who can reach any address of this '
+          'machine on port 8080 can use it',
         ),
       );
     });
