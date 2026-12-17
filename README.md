@@ -1344,10 +1344,10 @@ pub_relay cache import cache.bundle
 | `clear (<upstream>... \| --all)` | Deletes everything cached for those upstreams; `--all` also deletes the git mirrors. It asks first, and `--yes` is required when there is no terminal. |
 | `prune [<upstream>] …` | Evicts archives by policy. `--older-than <duration>` evicts those not served for that long. `--keep-versions <n>` keeps the newest *n* versions of each package. `--max-size <size>` evicts the least recently served until the archives fit. The options combine, and `--dry-run` only lists what would go. |
 | `clean [--listing-age 30d]` | Removes interrupted writes, records and archives missing their pair, and listings not fetched for `--listing-age`. It never touches a valid archive. A listing past its TTL is kept: the relay revalidates it cheaply. |
-| `warm <pubspec.lock>... [--url <relay>]` | Asks a running relay for every hosted package of the lockfiles, ahead of the builds that need them. It reports a hit, miss or failure for each package. A lockfile entry pointing at the relay's URL or at a configured upstream's URL is found under its route. |
+| `warm <pubspec.lock>... [--url <relay>]` | Asks a running relay for every hosted package of the lockfiles, ahead of the builds that need them. It reports a hit, miss or failure for each package. The relay is the one the configuration describes (`server.public_url`, or its host and port), unless `--url` or `$PUB_RELAY_URL` names another. A lockfile entry pointing at the relay's URL or at a configured upstream's URL is found under its route. When none is relayed it exits 1: that usually means the wrong relay. |
 | `import-pub-cache <upstream> [--package <name>]...` | Fills an upstream's cache from the packages already unpacked in `~/.pub-cache` (`--pub-cache`, `--from` to pick the source), so they need no download. See below. |
-| `export <file> [<upstream>...]` | Writes the upstreams' caches to one bundle file. It is a tar of the cache files plus a manifest; the archives are already compressed. Git mirrors aren't included. |
-| `import <file> [--overwrite]` | Loads a bundle. Every archive is checked against its record before it is written, and entries already cached are kept. An upstream id cached here for another URL is refused. |
+| `export <file> [<upstream>...]` | Writes the upstreams' caches to one bundle file. It is a tar of the cache files plus a manifest; the archives are already compressed. Git mirrors aren't included. The bundle is complete or not written at all, even while a relay is running. |
+| `import <file> [--overwrite]` | Loads a bundle. Every upstream in it must be one of this configuration's, at the same URL. Every archive is checked against its record before it is written, and entries already cached are kept. |
 
 **A running relay is respected.**
 - `serve` holds the cache lock.
@@ -1369,8 +1369,13 @@ pub_relay cache import cache.bundle
   the archive.
 - A `pubspec.lock` that recorded the published hash gets a one-time
   content-hash warning, and pub updates it.
+- pub's own cached listings (`hosted/<dir>/.cache/<package>-versions.json`)
+  are imported too, for packages the relay has no listing of. `dart pub
+  get` asks for the listing before any archive.
 - It is meant for filling a cache when an upstream is unreachable (offline,
-  or over a download quota). `remove` the rebuilt versions to get the
+  or over a download quota). A listing older than `metadata_ttl` is then
+  served only within `cache.stale_if_error`, so set that (for example
+  `30d`) to work offline. `remove` the rebuilt versions to get the
   originals again.
 
 ## Authentication and security

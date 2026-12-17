@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import 'package:pub_relay/pub_relay.dart';
 import 'package:pub_relay/src/cache/cache_admin.dart';
 import 'package:pub_relay/src/cli/cli.dart';
+import 'package:pub_relay/src/util/tar.dart';
 import 'package:test/test.dart';
 
 import '../support/mock_upstream.dart';
@@ -358,6 +359,16 @@ upstreams:
       ..createSync(recursive: true)
       ..writeAsStringSync(published.sha256);
 
+    // The listing as served before the import, and its ETag.
+    final (before, stopBefore) = await startRelay();
+    final etagClient = HttpClient();
+    final beforeResponse = await (await etagClient.getUrl(
+      before.resolve('api/packages/gamma'),
+    )).close();
+    final etag = beforeResponse.headers.value('etag');
+    await beforeResponse.drain<void>();
+    await stopBefore();
+
     var (code, out, err) = await cache([
       'import-pub-cache',
       'main',
@@ -396,14 +407,17 @@ upstreams:
     // without asking the upstream for the archive.
     final (relay, stop) = await startRelay();
     final client = HttpClient();
+    // The body changed, so the old ETag must not get a 304: a proxy would
+    // keep the published hash.
+    final revalidate = await client.getUrl(relay.resolve('api/packages/gamma'));
+    revalidate.headers.set(HttpHeaders.ifNoneMatchHeader, etag!);
+    final revalidated = await revalidate.close();
+    expect(revalidated.statusCode, 200);
+    expect(revalidated.headers.value('etag'), isNot(etag));
     final listing =
-        jsonDecode(
-              await (await (await client.getUrl(
-                relay.resolve('api/packages/gamma'),
-              )).close()).transform(utf8.decoder).join(),
-            )
-            as Map;
+        jsonDecode(await revalidated.transform(utf8.decoder).join()) as Map;
     client.close(force: true);
+    etagClient.close(force: true);
     final (bytes, outcome) = await fetch(relay, 'gamma', '3.0.0');
     await stop();
     expect(outcome, 'HIT');
@@ -506,8 +520,7 @@ packages:
     expect(out, contains('Exported'));
 
     final otherCache = p.join(dir.path, 'other');
-    (code, out, err) = await run([
-      'cache',
+    (code, out, err) = await cache([
       'import',
       bundle,
       '--cache-dir',
@@ -533,13 +546,7 @@ packages:
     archiveFile('beta', '1.0.0').writeAsBytesSync(bytes);
     (code, _, _) = await cache(['export', bundle, 'main']);
     final tampered = p.join(dir.path, 'third');
-    (code, out, _) = await run([
-      'cache',
-      'import',
-      bundle,
-      '--cache-dir',
-      tampered,
-    ]);
+    (code, out, _) = await cache(['import', bundle, '--cache-dir', tampered]);
     expect(code, ExitCodes.failure);
     expect(out, contains('does not match its record'));
     expect(
@@ -554,8 +561,7 @@ packages:
     File(p.join(dir.path, 'fourth', 'main', 'upstream.json')).writeAsStringSync(
       jsonEncode({'id': 'main', 'url': 'https://elsewhere.example/'}),
     );
-    (code, _, err) = await run([
-      'cache',
+    (code, _, err) = await cache([
       'import',
       bundle,
       '--cache-dir',
@@ -564,9 +570,38 @@ packages:
     expect(code, ExitCodes.failure);
     expect(err, contains('Clear it first'));
 
-    File(p.join(dir.path, 'junk')).writeAsStringSync('not a bundle');
+    // A bundle upstream this configuration lacks, or has at another URL,
+    // is refused: the relay would refuse to start on such a cache.
     (code, _, err) = await run([
       'cache',
+      'import',
+      bundle,
+      '--cache-dir',
+      p.join(dir.path, 'fifth'),
+    ]);
+    expect(code, ExitCodes.failure);
+    expect(err, contains('which this configuration does not have'));
+    final moved = File(p.join(dir.path, 'moved.yaml'))
+      ..writeAsStringSync('''
+upstreams:
+  - id: main
+    url: https://elsewhere.example/
+''');
+    (code, _, err) = await run([
+      'cache',
+      'import',
+      bundle,
+      '-c',
+      moved.path,
+      '--cache-dir',
+      p.join(dir.path, 'fifth'),
+    ]);
+    expect(code, ExitCodes.failure);
+    expect(err, contains('this configuration has "main" at'));
+    expect(Directory(p.join(dir.path, 'fifth', 'main')).existsSync(), isFalse);
+
+    File(p.join(dir.path, 'junk')).writeAsStringSync('not a bundle');
+    (code, _, err) = await cache([
       'import',
       p.join(dir.path, 'junk'),
       '--cache-dir',
@@ -575,6 +610,48 @@ packages:
     expect(code, ExitCodes.failure);
     expect(err, contains('not a pub_relay cache bundle'));
   });
+
+  test('a bundle naming a relay directory is refused', () async {
+    // A crafted bundle whose manifest claims ".git-mirrors" as an upstream.
+    final bundle = p.join(dir.path, 'evil.bundle');
+    TarFileWriter.create(bundle)
+      ..addBytes(
+        'pub_relay-bundle.json',
+        utf8.encode(
+          jsonEncode({
+            'format': 1,
+            'upstreams': [
+              {'id': '.git-mirrors', 'url': null},
+            ],
+          }),
+        ),
+      )
+      ..addBytes('.git-mirrors/x/config', utf8.encode('[core]\n'))
+      ..close();
+    final (code, _, err) = await cache(['import', bundle]);
+    expect(code, ExitCodes.failure);
+    expect(err, contains('invalid upstream id ".git-mirrors"'));
+    expect(Directory(p.join(cacheDir, '.git-mirrors')).existsSync(), isFalse);
+  });
+
+  test('changes it may not make are reported, not counted', () async {
+    await fill(['1.0.0']);
+    final package = Directory(p.join(cacheDir, 'main', 'archives', 'alpha'));
+    await Process.run('chmod', ['555', package.path]);
+    addTearDown(() => Process.run('chmod', ['755', package.path]));
+    final (code, out, err) = await cache(['prune', '--keep-versions', '1']);
+    expect(code, 0, reason: err); // Only one version: nothing to evict.
+    expect(out, contains('Freed 0 B'));
+    final (removeCode, removeOut, removeErr) = await cache([
+      'remove',
+      'main',
+      'alpha@1.0.0',
+    ]);
+    expect(removeCode, ExitCodes.failure);
+    expect(removeErr, contains('Cannot change the cache'));
+    expect(removeOut, isNot(contains('removed')));
+    expect(archiveFile('alpha', '1.0.0').existsSync(), isTrue);
+  }, testOn: '!windows');
 
   test('commands that change the cache respect a running relay', () async {
     await fill(['1.0.0']);
@@ -612,6 +689,299 @@ packages:
     (code, _, err) = await run(['serve', '-c', config.path, '--port', '0']);
     expect(code, ExitCodes.unavailable);
     expect(err, contains('is in use by another pub_relay'));
+  });
+
+  test('every cache subcommand has help', () async {
+    // `args` prints help with print(), outside the captured sinks.
+    for (final command in [
+      'info',
+      'list',
+      'verify',
+      'remove',
+      'clear',
+      'prune',
+      'clean',
+      'import-pub-cache',
+      'warm',
+      'export',
+      'import',
+    ]) {
+      final (code, _, _) = await run(['cache', command, '--help']);
+      expect(code, 0, reason: command);
+    }
+    final (code, _, _) = await cache(['info', 'extra']);
+    expect(code, ExitCodes.usage);
+  });
+
+  test('info reports mirrors, leftovers and unconfigured upstreams', () async {
+    await fill(['1.0.0']);
+    Directory(
+      p.join(cacheDir, '.git-mirrors', 'repo.git'),
+    ).createSync(recursive: true);
+    File(
+      p.join(cacheDir, '.git-mirrors', 'repo.git', 'HEAD'),
+    ).writeAsStringSync('ref: refs/heads/main\n');
+    File(
+      p.join(cacheDir, 'main', 'metadata', 'x.json.partial-1'),
+    ).writeAsStringSync('x');
+    Directory(
+      p.join(cacheDir, 'retired', 'metadata'),
+    ).createSync(recursive: true);
+    final (code, out, err) = await cache(['info']);
+    expect(code, 0, reason: err);
+    expect(out, contains('git mirrors: 1 repository(ies)'));
+    expect(out, contains('1 interrupted write(s)'));
+    expect(out, contains('not in the configuration: retired'));
+
+    final (_, empty, _) = await cache(['list', 'retired']);
+    expect(empty, contains('No cached archives.'));
+  });
+
+  test('clean lists at most ten files of a kind', () async {
+    await fill(['1.0.0']);
+    for (var i = 0; i < 12; i++) {
+      File(
+        p.join(cacheDir, 'main', 'archives', 'alpha', '0.0.$i.json'),
+      ).writeAsStringSync('{}');
+    }
+    final (code, out, _) = await cache(['clean', '--dry-run']);
+    expect(code, 0);
+    expect(out, contains('records without archive: 12'));
+    expect(out, contains('… and 2 more'));
+  });
+
+  test('import-pub-cache finds packages by --from', () async {
+    final pubCache = p.join(dir.path, 'pub-cache');
+    final elsewhere = p.join(pubCache, 'hosted', 'elsewhere.example');
+    File(p.join(elsewhere, 'delta-1.0.0', 'pubspec.yaml'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('name: delta\n');
+    // pub's own cached listing, with its "_" bookkeeping fields.
+    File(p.join(elsewhere, '.cache', 'delta-versions.json'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync(
+        jsonEncode({
+          'name': 'delta',
+          'latest': {'version': '1.0.0'},
+          'versions': [
+            {'version': '1.0.0', 'archive_url': 'https://x/delta.tar.gz'},
+          ],
+          '_fetchedAt': '2026-01-02T03:04:05.000Z',
+          '_etag': '"abc"',
+        }),
+      );
+    Directory(p.join(elsewhere, 'empty-1.0.0')).createSync();
+    Directory(p.join(elsewhere, 'nodash')).createSync();
+    Directory(p.join(elsewhere, 'Bad-1.0.0')).createSync();
+
+    var (code, _, err) = await cache([
+      'import-pub-cache',
+      'unknown',
+      '--pub-cache',
+      pubCache,
+    ]);
+    expect(code, ExitCodes.usage);
+    expect(err, contains('no upstream "unknown"'));
+
+    // By directory name under hosted/, and by path.
+    String out;
+    (code, out, err) = await cache([
+      'import-pub-cache',
+      'main',
+      '--pub-cache',
+      pubCache,
+      '--from',
+      'elsewhere.example',
+    ]);
+    expect(code, 0, reason: err);
+    expect(out, contains('Imported 1 version(s)'));
+    expect(out, contains('and 1 listing(s)'));
+    expect(out, contains('empty 1.0.0: no files; skipped'));
+    // The listing, so `dart pub get` can reach the archive offline.
+    final listing =
+        jsonDecode(
+              File(
+                p.join(cacheDir, 'main', 'metadata', 'delta.json'),
+              ).readAsStringSync(),
+            )
+            as Map;
+    expect(listing['fetched_at'], '2026-01-02T03:04:05.000Z');
+    expect(listing['etag'], '"abc"');
+    expect(jsonDecode(listing['body'] as String), isNot(contains('_etag')));
+    (code, out, _) = await cache([
+      'import-pub-cache',
+      'main',
+      '--from',
+      elsewhere,
+      '--overwrite',
+    ]);
+    expect(out, contains('Imported 1 version(s)'));
+  });
+
+  test('warm finds the relay from the configuration', () async {
+    upstream.publish('alpha', '1.0.0');
+    final (relay, stop) = await startRelay();
+    addTearDown(() async {
+      try {
+        await stop();
+      } on StateError {
+        // Already stopped.
+      }
+    });
+    // The same relay, described by a configuration with its address.
+    final described = File(p.join(dir.path, 'described.yaml'))
+      ..writeAsStringSync('''
+server:
+  host: 0.0.0.0
+  port: ${relay.port}
+cache:
+  directory: $cacheDir
+upstreams:
+  - id: main
+    url: ${upstream.url}
+    allow_http: true
+''');
+    final lock = File(p.join(dir.path, 'pubspec.lock'))
+      ..writeAsStringSync('''
+packages:
+  alpha:
+    description:
+      name: alpha
+      url: "${upstream.url}"
+    source: hosted
+    version: "1.0.0"
+''');
+    var (code, out, err) = await run([
+      'cache',
+      'warm',
+      lock.path,
+      '-c',
+      described.path,
+    ]);
+    expect(code, 0, reason: err);
+    expect(out, contains('miss  alpha 1.0.0'));
+
+    // Nothing relayed: a wrong relay, not a success.
+    lock.writeAsStringSync('''
+packages:
+  other:
+    description:
+      name: other
+      url: "https://pub.example.com"
+    source: hosted
+    version: "1.0.0"
+''');
+    (code, out, err) = await run([
+      'cache',
+      'warm',
+      lock.path,
+      '-c',
+      described.path,
+    ]);
+    expect(code, ExitCodes.failure);
+    expect(err, contains('None of the packages is relayed'));
+  });
+
+  test('warm reports failures and bad input', () async {
+    upstream.publish('alpha', '1.0.0');
+    final (relay, stop) = await startRelay();
+    addTearDown(() async {
+      try {
+        await stop();
+      } on StateError {
+        // Already stopped.
+      }
+    });
+    final lock = File(p.join(dir.path, 'pubspec.lock'))
+      ..writeAsStringSync('''
+packages:
+  missing:
+    description:
+      name: missing
+      url: "${upstream.url}"
+    source: hosted
+    version: "1.0.0"
+''');
+    var (code, out, err) = await cache([
+      'warm',
+      lock.path,
+      '--url',
+      '$relay',
+      '--token',
+      'some-relay-token',
+    ]);
+    expect(code, ExitCodes.failure, reason: err);
+    expect(out, contains('fail  missing 1.0.0: HTTP 404'));
+    expect(out, contains('1 failed'));
+
+    // A relay that is not there.
+    final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = socket.port;
+    await socket.close();
+    (code, out, _) = await cache([
+      'warm',
+      lock.path,
+      '--url',
+      'http://127.0.0.1:$port/',
+      '--timeout',
+      '2s',
+    ]);
+    expect(code, ExitCodes.failure);
+    expect(out, contains('fail  missing 1.0.0'));
+
+    File(p.join(dir.path, 'not.lock')).writeAsStringSync('just: text');
+    (code, _, err) = await cache(['warm', p.join(dir.path, 'not.lock')]);
+    expect(code, ExitCodes.failure);
+    expect(err, contains('not a pubspec.lock'));
+    for (final bad in [
+      ['--timeout', 'x'],
+      ['--concurrency', '0'],
+    ]) {
+      (code, _, _) = await cache(['warm', lock.path, ...bad]);
+      expect(code, ExitCodes.usage, reason: '$bad');
+    }
+  });
+
+  test('a bundle carries rebuilt archives and skips foreign entries', () async {
+    upstream.publish('gamma', '3.0.0');
+    final pubCache = p.join(dir.path, 'pub-cache');
+    final hosted = p.join(
+      pubCache,
+      'hosted',
+      pubCacheDirectoryName(upstream.url.toString()),
+    );
+    File(p.join(hosted, 'gamma-3.0.0', 'pubspec.yaml'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('name: gamma\n');
+    await cache(['import-pub-cache', 'main', '--pub-cache', pubCache]);
+    final bundle = p.join(dir.path, 'rebuilt.bundle');
+    await cache(['export', bundle]);
+
+    final other = p.join(dir.path, 'other');
+    final (code, _, err) = await cache([
+      'import',
+      bundle,
+      '--cache-dir',
+      other,
+    ]);
+    expect(code, 0, reason: err);
+    expect(
+      jsonDecode(
+        File(
+          p.join(other, 'main', 'archives', 'gamma', 'rebuilt.json'),
+        ).readAsStringSync(),
+      ),
+      contains('3.0.0'),
+    );
+    final (_, missing, missingErr) = await run([
+      'cache',
+      'import',
+      p.join(dir.path, 'no-such.bundle'),
+      '--cache-dir',
+      other,
+    ]);
+    expect(missing, isEmpty);
+    expect(missingErr, contains('Cannot read'));
   });
 
   test('the configuration is read without its secrets', () async {

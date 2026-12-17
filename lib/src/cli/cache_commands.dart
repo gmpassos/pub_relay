@@ -63,8 +63,24 @@ Future<int> _withCacheLock(
   CacheAdmin cache,
   Future<int> Function() action,
 ) async {
+  // A file the user may not change (a cache owned by the relay's service
+  // user) stops the command with a message rather than a stack trace.
+  Future<int> guarded() async {
+    try {
+      return await action();
+    } on FileSystemException catch (e) {
+      context.err.writeln(
+        'Cannot change the cache: ${e.message}'
+        '${e.path == null ? '' : ' (${e.path})'}'
+        '${e.osError == null ? '' : ': ${e.osError!.message}'}. '
+        'Run as the user that owns ${cache.root}.',
+      );
+      return ExitCodes.failure;
+    }
+  }
+
   if (args['force'] as bool) {
-    return action();
+    return guarded();
   }
   final CacheLock? lock;
   try {
@@ -90,7 +106,7 @@ Future<int> _withCacheLock(
     return ExitCodes.unavailable;
   }
   try {
-    return await action();
+    return await guarded();
   } finally {
     lock.release();
   }
@@ -112,6 +128,18 @@ Future<int> _withCacheLock(
   }
   lock.release();
   return (inUse: false, holder: null);
+}
+
+/// The URL the relay records for upstream [id] of [config] in the cache's
+/// `upstream.json` (see `PubRelayServer`'s identity check), or `null` when
+/// [config] has no such upstream.
+String? _identityUrl(RelayConfig config, String id) {
+  final upstream = config.upstreams[id];
+  if (upstream != null) return upstream.baseUrl.toString();
+  final view = config.gitViews[id];
+  if (view == null) return null;
+  final source = config.gitSources[view.sourceId];
+  return source == null ? null : 'git-view:${source.baseUrl}';
 }
 
 /// "3 days ago" style age of [time].
@@ -804,20 +832,23 @@ class _CacheImportPubCacheCommand extends _CacheSubcommand {
         packages: (a['package'] as List<String>).toSet(),
         overwrite: a['overwrite'] as bool,
         dryRun: dryRun,
+        upstreamUrl: _identityUrl(config, upstream),
       );
       for (final message in result.messages) {
         out.writeln('  $message');
       }
       out.writeln(
         '${dryRun ? 'Would import' : 'Imported'} ${result.imported} '
-        'version(s) (${formatBytes(result.bytes)}); ${result.skipped} '
-        'skipped (already cached or not a package), ${result.failed} failed.',
+        'version(s) (${formatBytes(result.bytes)}) and ${result.listings} '
+        'listing(s); ${result.skipped} skipped (already cached or not a '
+        'package), ${result.failed} failed.',
       );
       if (result.imported > 0 && !dryRun) {
         out.writeln(
           'These archives are rebuilt: a pubspec.lock that recorded the '
           'published hash gets a content-hash warning once, and pub updates '
-          'it.',
+          'it. While the upstream is unreachable, a listing older than '
+          'metadata_ttl is served only within cache.stale_if_error.',
         );
       }
       return result.failed == 0 ? ExitCodes.ok : ExitCodes.failure;
@@ -862,10 +893,8 @@ class _CacheWarmCommand extends _CacheSubcommand {
   Future<int> run() async {
     final lockfiles = rest(min: 1);
     final a = argResults!;
-    final base = _relayUrl(a, context);
     final timeout = parseDuration(a['timeout']);
     final concurrency = int.tryParse(a['concurrency'] as String);
-    if (base == null) return ExitCodes.usage;
     if (timeout == null) usageException('--timeout: invalid duration');
     if (concurrency == null || concurrency < 1) {
       usageException('--concurrency: must be a number of 1 or more');
@@ -873,6 +902,23 @@ class _CacheWarmCommand extends _CacheSubcommand {
     final opened = _openCache(a, context);
     if (opened == null) return ExitCodes.config;
     final config = opened.config;
+    // The relay this configuration describes, unless --url or
+    // $PUB_RELAY_URL names another.
+    final Uri? relayUrl;
+    if (a['url'] == null && context.environment[urlEnvVar] == null) {
+      final host = switch (config.server.host) {
+        '0.0.0.0' => '127.0.0.1',
+        '::' => '::1',
+        final other => other,
+      };
+      relayUrl =
+          config.server.publicUrl ??
+          Uri(scheme: 'http', host: host, port: config.server.port, path: '/');
+    } else {
+      relayUrl = _relayUrl(a, context);
+    }
+    if (relayUrl == null) return ExitCodes.usage;
+    final base = relayUrl;
     final token = a['token'] as String? ?? context.environment[tokenEnvVar];
 
     // Every hosted package of the lockfiles, once.
@@ -1001,6 +1047,16 @@ class _CacheWarmCommand extends _CacheSubcommand {
       '${queue.length} hosted package(s): '
       '${summary.isEmpty ? 'none' : summary.join(', ')}.',
     );
+    // Nothing relayed at all usually means the wrong relay (--url): warming
+    // nothing must not look like success.
+    final skipped = counts['not relayed'] ?? 0;
+    if (queue.isNotEmpty && skipped == queue.length) {
+      err.writeln(
+        'None of the packages is relayed by $base: check --url (or '
+        '\$$urlEnvVar) and the configuration.',
+      );
+      return ExitCodes.failure;
+    }
     return failures == 0 ? ExitCodes.ok : ExitCodes.failure;
   }
 }
@@ -1031,11 +1087,24 @@ class _CacheExportCommand extends _CacheSubcommand {
       requireCachedUpstream(cache, id);
     }
     final file = File(args.first).absolute;
-    final count = cache.exportBundle(
-      file.path,
-      upstreams: upstreams,
-      producer: 'pub_relay $pubRelayVersion',
-    );
+    final int count;
+    try {
+      count = cache.exportBundle(
+        file.path,
+        upstreams: upstreams,
+        knownUrls: {
+          for (final id in cache.upstreamIds())
+            id: _identityUrl(opened.config, id),
+        },
+        producer: 'pub_relay $pubRelayVersion',
+      );
+    } on FileSystemException catch (e) {
+      err.writeln(
+        'Cannot export: ${e.message}${e.path == null ? '' : ' (${e.path})'}. '
+        'Nothing was written to ${file.path}.',
+      );
+      return ExitCodes.failure;
+    }
     out.writeln(
       'Exported $count file(s) to ${file.path} '
       '(${formatBytes(file.lengthSync())}).',
@@ -1081,14 +1150,33 @@ class _CacheImportCommand extends _CacheSubcommand {
       err.writeln('$path: ${e.message}');
       return ExitCodes.failure;
     }
-    // An id cached here for another URL must not take the bundle's entries:
-    // the relay would serve one repository's packages as another's.
+    // Every upstream of the bundle must be this configuration's upstream of
+    // that id, with the same URL, and not cached here for another URL: the
+    // relay would otherwise refuse to start (its identity check), or serve
+    // one repository's packages as another's.
+    final config = opened.config;
     for (final MapEntry(key: id, value: url) in upstreams.entries) {
-      final existing = cache.upstreamUrl(id);
-      if (existing != null && url != null && existing != url) {
+      final expected = _identityUrl(config, id);
+      if (expected == null) {
         err.writeln(
-          'The bundle\'s "$id" is $url, but this cache holds "$id" for '
-          '$existing. Clear it first (`pub_relay cache clear $id`).',
+          'The bundle holds "$id", which this configuration does not have. '
+          'Export only the upstreams both sides share '
+          '(`pub_relay cache export <file> <upstream>...`).',
+        );
+        return ExitCodes.failure;
+      }
+      if (url != expected) {
+        err.writeln(
+          'The bundle\'s "$id" is ${url ?? 'of an unknown URL'}, but this '
+          'configuration has "$id" at $expected.',
+        );
+        return ExitCodes.failure;
+      }
+      final existing = cache.upstreamUrl(id);
+      if (existing != null && existing != expected) {
+        err.writeln(
+          'This cache holds "$id" for $existing. Clear it first '
+          '(`pub_relay cache clear $id`).',
         );
         return ExitCodes.failure;
       }

@@ -14,12 +14,14 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../git/deterministic_tar_gz.dart';
+import '../pub/pub_paths.dart' show isValidPackageName, isValidVersion;
 import '../pub/semver.dart';
 import '../util/tar.dart';
 import 'archive_cache.dart' show ArchiveRecord;
 import 'blob_store.dart' show checkBlobKey;
 import 'cache_layout.dart';
 import 'file_system_blob_store.dart' show FileSystemBlobStore;
+import 'metadata_cache.dart' show MetadataEntry;
 
 /// One cached archive found on disk.
 class CachedArchiveFile {
@@ -178,11 +180,18 @@ class ImportResult {
   int skipped = 0;
   int failed = 0;
   int bytes = 0;
+
+  /// Package listings imported (`import-pub-cache`).
+  int listings = 0;
   final List<String> messages = [];
 }
 
 /// The name of the bundle manifest, the first entry of an export.
 const String bundleManifestName = 'pub_relay-bundle.json';
+
+/// Valid upstream ids, as the configuration accepts them (and so the only
+/// names a bundle's entries may start with).
+final RegExp _upstreamIdPattern = RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$');
 
 /// A cache directory being inspected or maintained.
 class CacheAdmin {
@@ -534,14 +543,26 @@ class CacheAdmin {
   /// `archives/<package>/rebuilt.json`: the relay puts their hashes in the
   /// listings it serves (see `ArchiveCache.rebuiltHashes`). Versions already
   /// cached are skipped unless [overwrite].
+  ///
+  /// [upstreamUrl], when given, is recorded as the upstream's identity
+  /// (`upstream.json`) if none is, as the relay would: the cache then says
+  /// which repository it holds, for `export` and the relay's own check.
   ImportResult importPubCache(
     String upstream,
     String hostedDirectory, {
     Set<String> packages = const {},
     bool overwrite = false,
     bool dryRun = false,
+    String? upstreamUrl,
   }) {
     final result = ImportResult();
+    final identity = File(p.join(root, upstream, 'upstream.json'));
+    if (!dryRun && upstreamUrl != null && !identity.existsSync()) {
+      _writeAtomic(
+        identity,
+        utf8.encode(jsonEncode({'id': upstream, 'url': upstreamUrl})),
+      );
+    }
     final hashesDirectory = p.join(
       p.dirname(p.dirname(hostedDirectory)),
       'hosted-hashes',
@@ -550,6 +571,7 @@ class CacheAdmin {
     final dirs =
         Directory(hostedDirectory).listSync().whereType<Directory>().toList()
           ..sort((a, b) => a.path.compareTo(b.path));
+    final seenPackages = <String>{};
     for (final dir in dirs) {
       final name = p.basename(dir.path);
       // `<package>-<version>`: package names have no "-", versions may.
@@ -558,15 +580,13 @@ class CacheAdmin {
       final package = name.substring(0, dash);
       final version = name.substring(dash + 1);
       if (packages.isNotEmpty && !packages.contains(package)) continue;
-      final String archiveKeyValue;
-      try {
-        archiveKeyValue = archiveKey(upstream, package, version);
-      } on ArgumentError {
+      if (!isValidPackageName(package) || !isValidVersion(version)) {
         result.messages.add('$name: not a package directory; skipped');
         result.skipped++;
         continue;
       }
-      final archiveFile = _keyFile(archiveKeyValue);
+      seenPackages.add(package);
+      final archiveFile = _keyFile(archiveKey(upstream, package, version));
       if (archiveFile.existsSync() && !overwrite) {
         result.skipped++;
         continue;
@@ -620,7 +640,67 @@ class CacheAdmin {
         result.messages.add('$package $version: ${e.message} (${e.path})');
       }
     }
+    for (final package in seenPackages) {
+      _importPubListing(upstream, hostedDirectory, package, result, dryRun);
+    }
     return result;
+  }
+
+  /// Imports pub's cached listing of [package] (`.cache/<package>-versions.json`
+  /// in the hosted directory), when the relay has none: `dart pub get` asks
+  /// for the listing before any archive, so without one the imported
+  /// archives could not be reached while the upstream is unreachable.
+  ///
+  /// The listing keeps pub's fetch time and the upstream's ETag, so a
+  /// reachable upstream revalidates it cheaply. Once older than the
+  /// upstream's `metadata_ttl`, the relay serves it while the upstream is
+  /// unreachable only within `stale_if_error`.
+  void _importPubListing(
+    String upstream,
+    String hostedDirectory,
+    String package,
+    ImportResult result,
+    bool dryRun,
+  ) {
+    final target = _keyFile(listingKey(upstream, package));
+    if (target.existsSync()) return;
+    final source = File(
+      p.join(hostedDirectory, '.cache', '$package-versions.json'),
+    );
+    if (!source.existsSync()) return;
+    final Object? json;
+    try {
+      json = jsonDecode(source.readAsStringSync());
+    } on FormatException {
+      result.messages.add('$package: pub\'s cached listing is not JSON');
+      return;
+    }
+    if (json is! Map<String, Object?> || json['versions'] is! List) return;
+    // pub's own fields start with "_"; the rest is the upstream's listing.
+    final fetchedAt =
+        DateTime.tryParse('${json['_fetchedAt']}') ?? source.lastModifiedSync();
+    final etag = json['_etag'];
+    final body = {
+      for (final MapEntry(:key, :value) in json.entries)
+        if (!key.startsWith('_')) key: value,
+    };
+    if (!dryRun) {
+      _writeAtomic(
+        target,
+        utf8.encode(
+          jsonEncode(
+            MetadataEntry(
+              status: 200,
+              fetchedAt: fetchedAt,
+              etag: etag is String ? etag : null,
+              body: jsonEncode(body),
+            ).toJson(),
+          ),
+        ),
+      );
+    }
+    result.listings++;
+    result.messages.add('$package: listing from pub\'s cache');
   }
 
   // ------------------------------------------------------- export/import
@@ -629,14 +709,28 @@ class CacheAdmin {
   /// tar of the cache files (archives stay as they are; they are already
   /// compressed), led by a manifest. Interrupted writes and the git
   /// mirrors are left out. Returns the number of files written.
+  ///
+  /// The bundle is written to a temporary file and renamed to [path] only
+  /// once complete, so a failure never leaves a well-formed but partial
+  /// bundle. A file that disappears while exporting (a relay deleted or
+  /// replaced it) is left out.
+  ///
+  /// [knownUrls] gives the URL of an upstream whose `upstream.json` is
+  /// missing (filled only by `import-pub-cache`, say), for the manifest.
   int exportBundle(
     String path, {
     List<String> upstreams = const [],
+    Map<String, String?> knownUrls = const {},
     required String producer,
   }) {
     final ids = upstreams.isEmpty ? upstreamIds() : upstreams;
-    final writer = TarFileWriter.create(path);
+    final temp = File(
+      '$path${FileSystemBlobStore.partialMarker}'
+      '${DateTime.now().microsecondsSinceEpoch}',
+    );
+    final writer = TarFileWriter.create(temp.path);
     var count = 0;
+    var complete = false;
     try {
       writer.addBytes(
         bundleManifestName,
@@ -646,7 +740,8 @@ class CacheAdmin {
             'producer': producer,
             'created_at': DateTime.now().toUtc().toIso8601String(),
             'upstreams': [
-              for (final id in ids) {'id': id, 'url': upstreamUrl(id)},
+              for (final id in ids)
+                {'id': id, 'url': upstreamUrl(id) ?? knownUrls[id]},
             ],
           }),
         ),
@@ -671,12 +766,22 @@ class CacheAdmin {
           final relative = p.posix.joinAll(
             p.split(p.relative(file.path, from: root)),
           );
-          writer.addFile(relative, file);
-          count++;
+          try {
+            writer.addFile(relative, file);
+            count++;
+          } on PathNotFoundException {
+            // Removed by a running relay since it was listed: left out.
+          }
         }
       }
+      complete = true;
     } finally {
       writer.close();
+      if (complete) {
+        temp.renameSync(path);
+      } else if (temp.existsSync()) {
+        temp.deleteSync();
+      }
     }
     return count;
   }
@@ -700,6 +805,14 @@ class CacheAdmin {
             if (u is Map && u['id'] is String)
               u['id'] as String: u['url'] as String?,
         };
+        // Only upstream ids name bundle entries: an id such as
+        // ".git-mirrors" would let a bundle write into the relay's own
+        // directories (a git mirror's config runs commands on fetch).
+        for (final id in found!.keys) {
+          if (!_upstreamIdPattern.hasMatch(id)) {
+            throw FormatException('invalid upstream id "$id" in the bundle');
+          }
+        }
       });
     } on TarFormatException catch (e) {
       throw FormatException('not a pub_relay cache bundle ($e)');
@@ -886,12 +999,15 @@ class CacheAdmin {
     temp.renameSync(target.path);
   }
 
+  /// Deletes [file]: nothing freed when it does not exist. Any other
+  /// failure (permissions: the cache may belong to the relay's service
+  /// user) is thrown, so nothing is reported as freed that was not.
   RemovalResult _deleteFile(File file) {
     try {
       final size = file.lengthSync();
       file.deleteSync();
       return RemovalResult(1, size);
-    } on FileSystemException {
+    } on PathNotFoundException {
       return RemovalResult.none;
     }
   }

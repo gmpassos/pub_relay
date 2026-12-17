@@ -137,10 +137,16 @@ class TarFileWriter {
   }
 
   /// Adds the file [source] as [path], copied in chunks.
+  ///
+  /// The size is taken from the opened file, not from the path: a relay
+  /// that replaces the file meanwhile (by rename, as it writes) leaves this
+  /// handle on the old, complete file, so the entry is never cut short.
+  /// Throws [PathNotFoundException] when [source] is gone, before writing
+  /// anything.
   void addFile(String path, File source) {
-    final size = source.lengthSync();
-    _out.writeFromSync(tarFileHeader(path, size));
     final input = source.openSync();
+    final size = input.lengthSync();
+    _out.writeFromSync(tarFileHeader(path, size));
     try {
       final buffer = Uint8List(64 * 1024);
       var left = size;
