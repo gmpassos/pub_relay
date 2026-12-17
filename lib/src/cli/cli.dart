@@ -452,7 +452,10 @@ void _describeConfig(
   }
   out
     ..writeln(
-      '  Listening:   ${Uri(scheme: 'http', host: config.server.host, port: config.server.port, path: '/')}',
+      // Built by hand rather than with Uri, which throws on a host it
+      // cannot parse: the banner must print whatever the configuration
+      // holds. An IPv6 address is bracketed, as in a URL.
+      '  Listening:   http://${config.server.host.contains(':') ? '[${config.server.host}]' : config.server.host}:${config.server.port}/',
     )
     ..writeln(
       '  Public URL:  ${config.server.publicUrl ?? 'from each request\'s Host header'}'

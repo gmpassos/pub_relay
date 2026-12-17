@@ -7,6 +7,9 @@
   the configuration with the error.
 - A port in use is explained: another pub_relay or the pub_relay service may
   hold it, and `--port` or `server.port` picks another.
+- `server.host` / `--host` must be an IP address or a host name. A value like
+  `127.0.0.1:9000` (a port typed into the host) is now a configuration error,
+  instead of failing only when the server binds.
 
 ## 1.2.0
 
