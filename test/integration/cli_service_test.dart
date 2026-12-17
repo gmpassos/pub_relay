@@ -261,6 +261,39 @@ routes:
       expect(out, contains('env: PUB_RELAY_HOME=/var/lib/pub_relay'));
     }, testOn: '!windows');
 
+    test('a user service gets the user\'s location variables', () async {
+      final environment = {
+        'HOME': '/home/u',
+        'XDG_CONFIG_HOME': '/home/u/.cfg',
+        'ONEPUB_PATH': '/home/u/op',
+        'SECRET_TOKEN': 'not-passed',
+      };
+      var (code, out, err) = await run([
+        'service',
+        'install',
+        '--dry-run',
+      ], environment: environment);
+      expect(code, 0, reason: err);
+      // So `token_from: onepub` finds the login and pub's token store.
+      expect(out, contains('env: HOME=/home/u'));
+      expect(out, contains('env: XDG_CONFIG_HOME=/home/u/.cfg'));
+      expect(out, contains('env: ONEPUB_PATH=/home/u/op'));
+      expect(out, isNot(contains('SECRET_TOKEN')));
+
+      // A system service runs as root: the installing user's are not its.
+      (code, out, err) = await run([
+        'service',
+        'install',
+        '--system',
+        '--data-dir',
+        p.join(dir.path, 'system'),
+        '--dry-run',
+      ], environment: environment);
+      expect(code, 0, reason: err);
+      expect(out, isNot(contains('env: HOME=')));
+      expect(out, isNot(contains('ONEPUB_PATH')));
+    });
+
     test('--data-dir sets the home', () async {
       final data = p.join(dir.path, 'data');
       final (code, out, err) = await run([

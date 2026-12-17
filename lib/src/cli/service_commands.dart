@@ -87,6 +87,20 @@ class _ServicePlan {
   String get envFile => envFilePath(home);
 }
 
+/// The variables a user service gets from the installing shell: where the
+/// user's home and configuration directories are. A service manager may
+/// start the relay with few or none of them, and `auth.token_from` needs
+/// them to find the user's `onepub login` (`~/.onepub`, `$ONEPUB_PATH`) and
+/// pub's token store (Dart's configuration directory). Locations only,
+/// never secrets.
+const List<String> _userLocationVariables = [
+  'HOME',
+  'USERPROFILE',
+  'APPDATA',
+  'XDG_CONFIG_HOME',
+  onepubPathEnvVar,
+];
+
 /// The `serve` options a service records, which `reconfigure` and
 /// `reinstall` merge with the ones given (see [_mergeRecordedOptions]).
 const List<String> _recordedServeOptions = [
@@ -227,11 +241,23 @@ _ServicePlan? _planService(
     err.writeln('Cannot read ${e.path}: ${e.message}');
     return null;
   }
+  // The definition's environment: the home, and for a user service the
+  // directories `token_from` reads the user's login from (see
+  // [_userLocationVariables]). No secrets: those stay in the env file, out
+  // of the definition, which `service info` prints and others may read.
+  final definitionEnvironment = <String, String>{
+    pubRelayHomeEnvVar: home,
+    if (scope == svc.ServiceScope.user)
+      for (final name in _userLocationVariables)
+        if (context.baseEnvironment[name] case final String value
+            when value.isNotEmpty)
+          name: value,
+  };
   final configEnv = context.baseEnvironment[configEnvVar];
   final serviceEnvironment = <String, String>{
     ...?serviceEnvFile?.values,
     ...captured,
-    pubRelayHomeEnvVar: home,
+    ...definitionEnvironment,
     // Only to find the configuration here; the file found is baked in.
     if (configEnv != null && configEnv.isNotEmpty) configEnvVar: configEnv,
   };
@@ -264,9 +290,7 @@ _ServicePlan? _planService(
       serviceName: serviceName,
       description: 'pub_relay: caching proxy for Dart and Flutter packages',
       arguments: arguments,
-      // The home only: secrets stay in its env file, out of the service
-      // definition (which `service info` prints and others may read).
-      environment: {pubRelayHomeEnvVar: home},
+      environment: definitionEnvironment,
       scope: scope,
       restart: svc.RestartPolicy.always,
     ),

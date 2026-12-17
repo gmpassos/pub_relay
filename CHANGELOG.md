@@ -1,3 +1,21 @@
+## 1.2.0
+
+### Added
+
+- **`auth.token_from: onepub`:** an upstream can use the machine's `onepub
+  login` instead of a token of its own.
+  - The token is read from pub's token store (`pub-tokens.json` in Dart's
+    configuration directory), where `onepub login` puts it.
+  - `url` may be left out: it is then the logged-in organisation's hosted URL,
+    from `~/.onepub/onepub.yaml` (`$ONEPUB_PATH`).
+  - The token is read at startup and never copied.
+- **`auth.token_from: dart_pub`:** the token `dart pub token add <url>` stored
+  for the upstream's url, including tokens stored as an environment variable
+  name.
+- A user service gets the installing user's `HOME`, `XDG_CONFIG_HOME`,
+  `APPDATA` and `ONEPUB_PATH`, so `token_from` finds the same login. These
+  are locations, not secrets.
+
 ## 1.1.0
 
 ### Added

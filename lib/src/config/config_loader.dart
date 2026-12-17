@@ -12,6 +12,8 @@ import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
 import '../util/ip_network.dart';
+import '../util/onepub_login.dart';
+import '../util/pub_tokens.dart';
 import 'relay_config.dart';
 import 'units.dart';
 
@@ -306,7 +308,21 @@ class _ConfigParser {
 
       final authMap = _optionalMap(map, 'auth', path);
       final username = _string(authMap, 'username', '$path.auth');
-      final auth = _parseUpstreamAuth({...authMap}..remove('username'), path);
+      // `token_from` reads pub's token store, which holds hosted-repository
+      // tokens, never a git host's.
+      if (authMap.containsKey('token_from')) {
+        problems.add(
+          '$path.auth.token_from: only for hosted upstreams; use token_env '
+          'or token_file for a git source',
+        );
+      }
+      final auth = _parseUpstreamAuth(
+        {...authMap}
+          ..remove('username')
+          ..remove('token_from'),
+        path,
+        null,
+      );
       final policyName = _string(map, 'tag_policy', path) ?? 'follow';
       final tagPolicy = TagPolicy.values
           .where((p) => p.name == policyName)
@@ -724,13 +740,24 @@ class _ConfigParser {
         '(it names the cache directory)',
       );
     }
-    final urlText = _string(map, 'url', path);
-    Uri? baseUrl;
-    if (urlText == null) {
+    final authMap = _optionalMap(map, 'auth', path);
+    var urlText = _string(map, 'url', path);
+    // With `token_from: onepub` the url may be left out: it is the hosted
+    // URL of the organisation `onepub login` logged into, so the
+    // organisation id need not appear in the configuration at all.
+    if (urlText == null && authMap['token_from'] == _tokenFromOnePub) {
+      try {
+        urlText = readOnePubLogin(
+          environment: environment,
+        ).hostedUrl.toString();
+      } on OnePubLoginException catch (e) {
+        problems.add('$path.url: not set, and $e');
+      }
+    } else if (urlText == null) {
       problems.add('$path.url: is required');
-    } else {
-      baseUrl = _httpUrl(urlText, '$path.url');
     }
+    Uri? baseUrl;
+    if (urlText != null) baseUrl = _httpUrl(urlText, '$path.url');
     final allowHttp = _bool(map, 'allow_http', path, false);
     if (baseUrl != null) {
       if (baseUrl.userInfo.isNotEmpty) {
@@ -770,7 +797,7 @@ class _ConfigParser {
       }
     }
 
-    final auth = _parseUpstreamAuth(_optionalMap(map, 'auth', path), path);
+    final auth = _parseUpstreamAuth(authMap, path, baseUrl);
     final cacheMap = _optionalMap(map, 'cache', path);
     _checkKeys(cacheMap, '$path.cache', _cachePolicyKeys);
     final cache = _parseCachePolicy(cacheMap, '$path.cache', cacheDefaults);
@@ -831,16 +858,30 @@ class _ConfigParser {
     );
   }
 
-  UpstreamAuth? _parseUpstreamAuth(Map<Object?, Object?> map, String parent) {
+  /// `auth.token_from` value: the token `onepub login` stored.
+  static const String _tokenFromOnePub = 'onepub';
+
+  /// `auth.token_from` value: the token `dart pub token add` stored.
+  static const String _tokenFromDartPub = 'dart_pub';
+
+  /// Parses an upstream's `auth`; [baseUrl] is the upstream's URL (`null`
+  /// when invalid), which `token_from` looks its token up by.
+  UpstreamAuth? _parseUpstreamAuth(
+    Map<Object?, Object?> map,
+    String parent,
+    Uri? baseUrl,
+  ) {
     final path = '$parent.auth';
     _checkKeys(map, path, const {
       'mode',
       'token',
       'token_env',
       'token_file',
+      'token_from',
       'auth_cache_ttl',
     });
-    final hasToken = _secretKeys.any(map.containsKey);
+    final hasToken =
+        _secretKeys.any(map.containsKey) || map.containsKey('token_from');
     final modeName =
         _string(map, 'mode', path) ?? (hasToken ? 'token' : 'none');
     final mode = UpstreamAuthMode.values
@@ -857,7 +898,11 @@ class _ConfigParser {
       // On failure the problem is already recorded and no config will be
       // built; a placeholder keeps the upstream defined so routes and token
       // scopes naming it do not report follow-up errors.
-      token = _secret(map, path) ?? const Secret('', source: 'invalid');
+      token =
+          (map.containsKey('token_from')
+              ? _storedToken(map, path, baseUrl)
+              : _secret(map, path)) ??
+          const Secret('', source: 'invalid');
     } else if (hasToken) {
       problems.add('$path: a token is only used with mode: token');
     }
@@ -1167,6 +1212,57 @@ class _ConfigParser {
         }
         final value = _string(map, 'token', path);
         return value == null ? null : Secret(value, source: 'inline');
+    }
+  }
+
+  /// Reads `token_from`: the token this machine's user already stored for
+  /// [url], instead of a copy in the relay's configuration.
+  ///
+  /// - `onepub`: the token `onepub login` stored. With the url left out
+  ///   it is the logged-in organisation's (see [_parseUpstream]).
+  /// - `dart_pub`: the token `dart pub token add <url>` stored.
+  ///
+  /// Both live in pub's token store (`pub-tokens.json`, see [readPubToken]).
+  /// The token is read when the configuration is loaded, so a relay picks up
+  /// a new login when it restarts.
+  Secret? _storedToken(Map<Object?, Object?> map, String path, Uri? url) {
+    final others = _secretKeys.where(map.containsKey).toList();
+    if (others.isNotEmpty) {
+      problems.add('$path: use only one of token_from, ${others.join(', ')}');
+      return null;
+    }
+    final from = _string(map, 'token_from', path);
+    if (from == null) return null;
+    if (from != _tokenFromOnePub && from != _tokenFromDartPub) {
+      problems.add(
+        '$path.token_from: unknown source "$from" (use $_tokenFromOnePub or '
+        '$_tokenFromDartPub)',
+      );
+      return null;
+    }
+    // An invalid url is reported where it is parsed.
+    if (url == null) return null;
+    final onepub = from == _tokenFromOnePub;
+    try {
+      final token = readPubToken(
+        url,
+        environment: environment,
+        loginHint: onepub
+            ? 'run `onepub login` (for the organisation of this url)'
+            : 'add one with `dart pub token add $url`',
+      );
+      return Secret(
+        token.value,
+        source: [
+          onepub ? 'onepub login' : 'dart pub token',
+          token.file,
+          if (token.environmentVariable case final String variable)
+            'env:$variable',
+        ].join(', '),
+      );
+    } on PubTokenException catch (e) {
+      problems.add('$path.token_from: $e');
+      return null;
     }
   }
 
