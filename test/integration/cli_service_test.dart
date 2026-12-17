@@ -533,6 +533,47 @@ routes:
       expect(File(envFile()).existsSync(), isFalse);
     });
 
+    test(
+      'a recorded configuration this version refuses is not restarted',
+      () async {
+        // A relay recorded open on the network (as a 1.x service would be).
+        final config = File(p.join(dir.path, 'open.yaml'))
+          ..writeAsStringSync(
+            'server:\n  host: 0.0.0.0\nauth:\n  required: false\n',
+          );
+        await install(['-c', config.path]);
+        // The configuration loses its opt-out: it now needs tokens.
+        config.writeAsStringSync('server:\n  host: 0.0.0.0\n');
+        driver.calls.clear();
+
+        var (code, _, err) = await run(['service', 'reinstall']);
+        expect(code, ExitCodes.config);
+        expect(err, contains('would fail to start'));
+        expect(err, contains('makes this relay reachable'));
+
+        String out;
+        (code, out, _) = await run(['update', '--refresh-services']);
+        expect(code, ExitCodes.config);
+        expect(out, contains('Did not refresh'));
+        expect(driver.calls, isEmpty);
+
+        // A token supplied with --env makes it valid again.
+        config.writeAsStringSync('''
+server:
+  host: 0.0.0.0
+auth:
+  tokens:
+    - name: lan
+      token_env: LAN_TOKEN
+''');
+        (code, _, err) = await run(
+          ['service', 'reinstall', '--env', 'LAN_TOKEN'],
+          environment: {'LAN_TOKEN': 'a-lan-token-0123456789'},
+        );
+        expect(code, 0, reason: err);
+      },
+    );
+
     test('reinstall of a service that is not installed fails', () async {
       final (code, _, err) = await run(['service', 'reinstall']);
       expect(code, ExitCodes.failure);

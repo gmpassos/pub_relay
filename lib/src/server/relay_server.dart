@@ -115,6 +115,17 @@ class PubRelayServer {
     RelayConfig config, {
     BlobStore? store,
   }) async {
+    // The configuration loader refuses a reachable relay without tokens;
+    // one built in code (or opted out with `auth.required: false`) that is
+    // open to others is at least said out loud.
+    if (!config.security.authRequired && !config.server.localOnly) {
+      _log.warning(
+        'Client auth is off on ${config.server.host}:${config.server.port}'
+        '${config.server.publicUrl == null ? '' : ' (${config.server.publicUrl})'}'
+        ': anyone who can reach this relay can use it, including its '
+        'token-mode upstreams.',
+      );
+    }
     final blobStore = store ?? FileSystemBlobStore(config.cache.directory);
     await blobStore.open();
     await _checkFingerprints(config, blobStore);

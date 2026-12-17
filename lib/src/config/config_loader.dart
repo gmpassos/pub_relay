@@ -213,6 +213,7 @@ class _ConfigParser {
       securityMap,
       _optionalMap(root, 'auth', ''),
       upstreams,
+      server,
     );
 
     if (problems.isNotEmpty) return null;
@@ -603,7 +604,7 @@ class _ConfigParser {
       'max_request_body',
       'max_url_length',
     });
-    final host = o.host ?? _string(map, 'host', path) ?? '0.0.0.0';
+    final host = o.host ?? _string(map, 'host', path) ?? '127.0.0.1';
     if (!_isListenHost(host)) {
       problems.add(
         '${o.host != null ? '--host' : '$path.host'}: "$host" is not an IP '
@@ -1058,10 +1059,14 @@ class _ConfigParser {
     return ok ? List.unmodifiable(targets) : null;
   }
 
+  /// Parses `security` and `auth`. [server] decides whether client tokens
+  /// are required by default: they are unless the relay is local-only
+  /// ([ServerConfig.localOnly]).
   SecurityConfig _parseSecurity(
     Map<Object?, Object?> security,
     Map<Object?, Object?> auth,
     Map<String, UpstreamConfig> upstreams,
+    ServerConfig server,
   ) {
     _checkKeys(security, 'security', const {
       'allowed_networks',
@@ -1149,15 +1154,43 @@ class _ConfigParser {
       }
     }
 
-    final authRequired = _bool(auth, 'required', 'auth', tokens.isNotEmpty);
+    // Whether every hosted upstream and every git source checks each
+    // client's own credential (passthrough): then the upstreams, not relay
+    // tokens, decide who may read what. Git views use their source's auth.
+    final allPassthrough =
+        upstreams.values.every(
+          (u) => u.auth.mode == UpstreamAuthMode.passthrough,
+        ) &&
+        _gitSources.values.every(
+          (s) => s.auth.mode == UpstreamAuthMode.passthrough,
+        );
+    // Secure by default: a relay that others can reach needs a client token
+    // unless `auth.required: false` deliberately opens it. Only a
+    // local-only relay is open by default. A passthrough-only relay is not
+    // made to require relay tokens it has none of: its upstreams decide.
+    final requiredByDefault =
+        tokens.isNotEmpty || (!server.localOnly && !allPassthrough);
+    final authRequired = _bool(auth, 'required', 'auth', requiredByDefault);
     if (authRequired && tokens.isEmpty) {
-      final allPassthrough = upstreams.values.every(
-        (u) => u.auth.mode == UpstreamAuthMode.passthrough,
-      );
-      if (!allPassthrough) {
+      if (auth.containsKey('required')) {
+        if (!allPassthrough) {
+          problems.add(
+            'auth.required: is true but auth.tokens is empty, so no client '
+            'could use the relay',
+          );
+        }
+      } else if (resolveSecrets &&
+          // An invalid host is already reported; it is not an exposure.
+          _isListenHost(server.host)) {
+        // The `pub_relay cache` commands (resolveSecrets: false) are exempt:
+        // they serve nothing, and must open a cache whose configuration is
+        // not yet servable.
         problems.add(
-          'auth.required: is true but auth.tokens is empty, so no client '
-          'could use the relay',
+          'auth.tokens: ${_exposure(server)} makes this relay reachable by '
+          'others, so clients need a token, but auth.tokens is empty. Add '
+          'a token (auth.tokens: [{name: …, token_env: …}]), listen on '
+          '127.0.0.1 only, or set auth.required: false to let anyone who '
+          'can reach it use it',
         );
       }
     }
@@ -1179,6 +1212,16 @@ class _ConfigParser {
       allowedNetworks: List.unmodifiable(networks),
       statsRequireAdmin: statsRequireAdmin,
     );
+  }
+
+  /// What makes [server] reachable by others, for messages: the first of a
+  /// non-loopback host, trusted proxy headers, or a non-loopback public URL.
+  static String _exposure(ServerConfig server) {
+    if (!isLoopbackHost(server.host)) return 'server.host ${server.host}';
+    if (server.trustProxyHeaders) {
+      return 'server.trust_proxy_headers (a reverse proxy in front)';
+    }
+    return 'server.public_url ${server.publicUrl}';
   }
 
   // ----------------------------------------------------------------- secrets

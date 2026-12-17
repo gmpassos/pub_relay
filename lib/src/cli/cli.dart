@@ -303,7 +303,11 @@ void _addConfigOptions(ArgParser parser) {
     )
     ..addOption(
       'host',
-      help: 'Address to listen on (overrides server.host).',
+      help:
+          'Address to listen on (overrides server.host; default 127.0.0.1, '
+          'this machine only). Any other address makes the relay reachable '
+          'by others, so it then needs auth.tokens (or auth.required: '
+          'false).',
       valueHelp: 'address',
     )
     ..addOption(
@@ -449,6 +453,36 @@ _LoadedConfig? _loadConfig(
   }
 }
 
+/// The "Client auth" line of [_describeConfig]: whether clients need a
+/// token, and plainly when a relay others can reach is open to them (the
+/// warning for `auth.required: false` on a non-local relay).
+String _describeClientAuth(RelayConfig config) {
+  final security = config.security;
+  final tokens = '${security.tokens.length} token(s)';
+  final networks = security.allowedNetworks.isEmpty
+      ? ''
+      : ', networks ${security.allowedNetworks.join(', ')}';
+  if (security.authRequired) return 'required, $tokens$networks';
+  final open = config.server.localOnly
+      ? 'none (local only)'
+      : 'NONE: anyone who can reach ${_reachableAt(config.server)} can use it';
+  return security.tokens.isEmpty
+      ? '$open$networks'
+      : 'optional, $tokens; $open$networks';
+}
+
+/// Where clients reach [server]: its public URL, else its listen address.
+/// A wildcard address is no address anyone reaches: it means every one of
+/// this machine's, which is what is said.
+String _reachableAt(ServerConfig server) {
+  if (server.publicUrl case final Uri url) return url.toString();
+  if (server.host == '0.0.0.0' || server.host == '::') {
+    return 'any address of this machine on port ${server.port}';
+  }
+  final host = server.host.contains(':') ? '[${server.host}]' : server.host;
+  return 'http://$host:${server.port}/';
+}
+
 /// Describes the configuration (shared by the startup banner and
 /// `check-config`).
 void _describeConfig(
@@ -457,7 +491,6 @@ void _describeConfig(
   required String source,
   required EnvFile? envFile,
 }) {
-  final security = config.security;
   out.writeln('  Config:      $source');
   if (envFile != null) {
     // Names only: the values are secrets.
@@ -479,11 +512,7 @@ void _describeConfig(
       '${config.server.trustProxyHeaders ? ' (X-Forwarded-* trusted)' : ''}',
     )
     ..writeln('  Cache:       ${config.cache.directory}')
-    ..writeln(
-      '  Client auth: ${security.authRequired ? 'required' : 'optional'}, '
-      '${security.tokens.length} token(s)'
-      '${security.allowedNetworks.isEmpty ? '' : ', networks ${security.allowedNetworks.join(', ')}'}',
-    )
+    ..writeln('  Client auth: ${_describeClientAuth(config)}')
     ..writeln('  Routes:');
   final width = config.routes.fold(
     0,

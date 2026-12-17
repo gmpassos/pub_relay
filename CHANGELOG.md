@@ -1,3 +1,39 @@
+## 2.0.0
+
+### Breaking
+
+- **Secure by default.** A relay is open to anyone only when it is
+  local-only. That means `server.host` is a loopback address,
+  `trust_proxy_headers` is off, and any `public_url` is loopback. A relay
+  others can reach needs `auth.tokens`. Without them, `serve`,
+  `check-config` and `service install` refuse the configuration and name
+  what made the relay reachable.
+- **The default `server.host` is now `127.0.0.1`** (it was `0.0.0.0`). A
+  relay started with no configuration serves this machine only.
+
+**Migrating:**
+- To serve other machines, set `server.host` (or `--host 0.0.0.0`) and add
+  `auth.tokens`, giving clients the token with `dart pub token add`.
+- To keep a deliberately open relay, set `auth.required: false`. The relay
+  then warns at startup that anyone who can reach it can use it.
+- An installed service that relied on the old default now listens on
+  loopback only. Run `pub_relay service reconfigure --host 0.0.0.0` after
+  configuring a token.
+- `pub_relay update` and `service reinstall` check the service's recorded
+  configuration with the new version first. One it would refuse (a
+  reachable relay without tokens) is not restarted into a crash loop: they
+  say what to fix instead.
+
+### Changed
+
+- The startup output and `check-config` say `Client auth: none (local
+  only)` for an open local relay, and `NONE: anyone who can reach … can use
+  it` for an opted-out one.
+- A relay whose every upstream and git source uses passthrough needs no
+  relay token, since each client's upstream credential is checked.
+- `PubRelayServer.start` logs a warning when a relay others can reach has
+  client auth off, also for a configuration built in code.
+
 ## 1.3.0
 
 ### Added

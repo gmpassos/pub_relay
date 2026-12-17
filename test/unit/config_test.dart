@@ -129,6 +129,8 @@ server:
   port: 9000
 logging:
   level: error
+auth:
+  required: false   # the public_url override makes it reachable by others
 ''',
         overrides: const ConfigOverrides(
           host: '127.0.0.1',
@@ -206,11 +208,152 @@ upstreams:
     });
   });
 
+  group('secure by default', () {
+    const tokenYaml = '''
+auth:
+  tokens:
+    - name: ci
+      token_env: CI_TOKEN
+''';
+    const tokenEnv = {'CI_TOKEN': 'a-ci-token-0123456789'};
+
+    test('the default relay is local-only and open', () {
+      final config = parseRelayConfig('');
+      expect(config.server.host, '127.0.0.1');
+      expect(config.server.localOnly, isTrue);
+      expect(config.security.authRequired, isFalse);
+    });
+
+    test('isLoopbackHost', () {
+      for (final host in [
+        '127.0.0.1',
+        '127.9.9.9',
+        '::1',
+        '[::1]',
+        'LOCALHOST',
+      ]) {
+        expect(isLoopbackHost(host), isTrue, reason: host);
+      }
+      for (final host in ['0.0.0.0', '::', '10.0.0.1', '[::]', 'relay.lan']) {
+        expect(isLoopbackHost(host), isFalse, reason: host);
+      }
+    });
+
+    test('local-only relays stay open without tokens', () {
+      for (final server in [
+        'host: 127.0.0.1',
+        'host: 127.0.0.2',
+        'host: "::1"',
+        'host: localhost',
+        'public_url: http://localhost:8080',
+        'public_url: http://127.0.0.1:8080/relay',
+      ]) {
+        final config = parseRelayConfig('server:\n  $server\n');
+        expect(config.server.localOnly, isTrue, reason: server);
+        expect(config.security.authRequired, isFalse, reason: server);
+      }
+    });
+
+    test('a relay others can reach needs a token', () {
+      for (final (server, exposure) in [
+        ('host: 0.0.0.0', 'server.host 0.0.0.0'),
+        ('host: "::"', 'server.host ::'),
+        ('host: 192.168.1.10', 'server.host 192.168.1.10'),
+        ('host: relay.lan', 'server.host relay.lan'),
+        ('trust_proxy_headers: true', 'server.trust_proxy_headers'),
+        ('public_url: https://x.example', 'server.public_url https://x'),
+      ]) {
+        expect(problemsOf('server:\n  $server\n'), [
+          allOf(
+            startsWith('auth.tokens: $exposure'),
+            contains('set auth.required: false'),
+          ),
+        ], reason: server);
+      }
+      // --host counts like the file.
+      expect(
+        () => parseRelayConfig(
+          '',
+          overrides: const ConfigOverrides(host: '0.0.0.0'),
+        ),
+        throwsA(isA<ConfigException>()),
+      );
+    });
+
+    test('a token makes it required on any host', () {
+      for (final host in ['127.0.0.1', '0.0.0.0']) {
+        final config = parseRelayConfig(
+          'server:\n  host: $host\n$tokenYaml',
+          environment: tokenEnv,
+        );
+        expect(config.security.authRequired, isTrue, reason: host);
+      }
+    });
+
+    test('auth.required: false opens a non-local relay on purpose', () {
+      final config = parseRelayConfig(
+        'server:\n  host: 0.0.0.0\nauth:\n  required: false\n',
+      );
+      expect(config.server.localOnly, isFalse);
+      expect(config.security.authRequired, isFalse);
+    });
+
+    test('a passthrough-only relay needs no relay token', () {
+      final config = parseRelayConfig('''
+server:
+  host: 0.0.0.0
+upstreams:
+  - id: private
+    url: https://pub.example.com/
+    auth:
+      mode: passthrough
+''');
+      // Its upstream decides: relay tokens it has none of are not demanded
+      // (that would also lock everyone out of /-/client-config).
+      expect(config.security.authRequired, isFalse);
+      expect(config.security.tokens, isEmpty);
+
+      // A token-mode git source is not passthrough: it needs relay tokens.
+      expect(
+        problemsOf(
+          '''
+server:
+  host: 0.0.0.0
+upstreams:
+  - id: private
+    url: https://pub.example.com/
+    auth:
+      mode: passthrough
+git:
+  sources:
+    - id: gh
+      url: https://github.com
+      repositories: [acme/*]
+      auth:
+        token_env: GITHUB_TOKEN
+''',
+          env: const {'GITHUB_TOKEN': 'gh-token-0123456789'},
+        ),
+        [startsWith('auth.tokens: server.host 0.0.0.0')],
+      );
+    });
+
+    test('the cache commands load such a configuration anyway', () {
+      final config = parseRelayConfig(
+        'server:\n  host: 0.0.0.0\n',
+        resolveSecrets: false,
+      );
+      expect(config.server.host, '0.0.0.0');
+    });
+  });
+
   group('validation', () {
     test('server.host must be an address or a host name', () {
       for (final host in ['0.0.0.0', '127.0.0.1', '::', '::1', 'relay.lan']) {
         expect(
-          parseRelayConfig('server:\n  host: "$host"\n').server.host,
+          parseRelayConfig(
+            'server:\n  host: "$host"\nauth:\n  required: false\n',
+          ).server.host,
           host,
         );
       }

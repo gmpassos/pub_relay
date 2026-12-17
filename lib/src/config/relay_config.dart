@@ -5,6 +5,8 @@
 /// validation errors; the constructors here only assert invariants.
 library;
 
+import 'dart:io' show InternetAddress;
+
 import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
 
@@ -31,7 +33,8 @@ class Secret {
 /// HTTP listener settings.
 @immutable
 class ServerConfig {
-  /// Address to bind (`0.0.0.0`, `127.0.0.1`, `::`).
+  /// Address to bind (`127.0.0.1`, the default; `0.0.0.0` or `::` for
+  /// every interface).
   final String host;
 
   /// Port to bind; `0` picks a free port (tests).
@@ -53,13 +56,35 @@ class ServerConfig {
   final int maxUrlLength;
 
   const ServerConfig({
-    this.host = '0.0.0.0',
+    this.host = '127.0.0.1',
     this.port = 8080,
     this.publicUrl,
     this.trustProxyHeaders = false,
     this.maxRequestBodyBytes = 64 * 1024,
     this.maxUrlLength = 4096,
   });
+
+  /// Whether only this machine can use the relay: it listens on a loopback
+  /// address, does not trust proxy headers, and has no public URL other
+  /// than a loopback one. A reverse proxy on the same machine (which sets
+  /// `trust_proxy_headers` or `public_url`) makes it reachable by others.
+  ///
+  /// Only a local-only relay is open by default: anything else needs a
+  /// client token unless `auth.required: false` says otherwise.
+  bool get localOnly =>
+      isLoopbackHost(host) &&
+      !trustProxyHeaders &&
+      (publicUrl == null || isLoopbackHost(publicUrl!.host));
+}
+
+/// Whether [host] names this machine only: a loopback address
+/// (`127.0.0.0/8`, `::1`, also bracketed) or `localhost`.
+bool isLoopbackHost(String host) {
+  final bare = host.startsWith('[') && host.endsWith(']')
+      ? host.substring(1, host.length - 1)
+      : host;
+  if (bare.toLowerCase() == 'localhost') return true;
+  return InternetAddress.tryParse(bare)?.isLoopback ?? false;
 }
 
 /// Freshness and size limits for one upstream's cache entries.

@@ -4,7 +4,9 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:logging/logging.dart';
 import 'package:path/path.dart' as p;
+import 'package:pub_relay/pub_relay.dart';
 
 import 'package:test/test.dart';
 
@@ -458,6 +460,8 @@ security:
   trust_proxy_headers: true
 security:
   allowed_networks: [10.0.0.0/8]
+auth:
+  required: false   # behind a proxy (public): opt out of the token default
 ''',
       );
       // A forged first entry, then the real client address the proxy
@@ -493,6 +497,40 @@ security:
     );
   });
 
+  test('a relay open to others warns when it starts', () async {
+    final records = <String>[];
+    final subscription = Logger.root.onRecord.listen(
+      (r) => records.add('${r.level.name} ${r.message}'),
+    );
+    addTearDown(subscription.cancel);
+    final config = parseRelayConfig(
+      '''
+server:
+  host: 127.0.0.1
+  port: 0
+  trust_proxy_headers: true
+upstreams:
+${upstreamYaml('main', public.url)}
+auth:
+  required: false
+''',
+      overrides: ConfigOverrides(
+        cacheDirectory: p.join(Directory.systemTemp.path, 'unused'),
+      ),
+    );
+    final cache = await Directory.systemTemp.createTemp('pub_relay_warn_');
+    addTearDown(() => cache.delete(recursive: true));
+    final server = await PubRelayServer.start(
+      config,
+      store: FileSystemBlobStore(cache.path),
+    );
+    await server.close();
+    expect(
+      records,
+      contains(startsWith('WARNING Client auth is off on 127.0.0.1:0')),
+    );
+  });
+
   group('public URL', () {
     test('public_url is used for archive URLs', () async {
       public.publish('alpha', '1.0.0');
@@ -501,6 +539,8 @@ upstreams:
 ${upstreamYaml('main', public.url)}
 server:
   public_url: https://pub-relay.example.com/mirror
+auth:
+  required: false
 ''');
       final listing = await relay.get('api/packages/alpha');
       expect(
@@ -524,6 +564,8 @@ upstreams:
 ${upstreamYaml('main', public.url)}
 server:
   trust_proxy_headers: true
+auth:
+  required: false
 ''');
       String archiveUrl(TestResponse r) =>
           ((r.json as Map)['latest'] as Map)['archive_url'] as String;
@@ -546,6 +588,8 @@ upstreams:
 ${upstreamYaml('main', public.url)}
 server:
   trust_proxy_headers: true
+auth:
+  required: false
 ''');
       final listing = await relay.get(
         'api/packages/alpha',

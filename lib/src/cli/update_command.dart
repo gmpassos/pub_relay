@@ -370,6 +370,16 @@ class _UpdateCommand extends Command<int> {
         manager,
         context,
       );
+      final problem = _configProblemOf(descriptor, context);
+      if (problem != null) {
+        say(
+          'Did not refresh the "$serviceName" service: its configuration is '
+          'not valid for pub_relay $pubRelayVersion, so it would fail to '
+          'start.\n$problem\nFix the configuration, then run `pub_relay '
+          'service reinstall` (or `service reconfigure` with new options).',
+        );
+        return ExitCodes.config;
+      }
       final wasRunning = status == svc.ServiceStatus.running;
       await manager.reinstall(descriptor, startNow: wasRunning);
       say(
