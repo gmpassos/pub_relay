@@ -1,3 +1,13 @@
+## 1.2.1
+
+### Changed
+
+- `serve` prints its configuration before it opens the port. A relay that
+  cannot start (a port in use, a cache that belongs to another URL) now shows
+  the configuration with the error.
+- A port in use is explained: another pub_relay or the pub_relay service may
+  hold it, and `--port` or `server.port` picks another.
+
 ## 1.2.0
 
 ### Added

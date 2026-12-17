@@ -439,7 +439,6 @@ void _describeConfig(
   StringSink out, {
   required String source,
   required EnvFile? envFile,
-  Uri? listening,
 }) {
   final security = config.security;
   out.writeln('  Config:      $source');
@@ -453,7 +452,7 @@ void _describeConfig(
   }
   out
     ..writeln(
-      '  Listening:   ${listening ?? 'http://${config.server.host}:${config.server.port}/'}',
+      '  Listening:   ${Uri(scheme: 'http', host: config.server.host, port: config.server.port, path: '/')}',
     )
     ..writeln(
       '  Public URL:  ${config.server.publicUrl ?? 'from each request\'s Host header'}'
@@ -596,6 +595,17 @@ class _ServeCommand extends Command<int> {
     final redactor = Redactor(config.secrets);
     final logSubscription = _setUpLogging(config.logLevel, redactor, err);
     try {
+      // The configuration is shown before the server starts, so a failure
+      // to start (a port in use, a cache that belongs to another URL) comes
+      // with the configuration that caused it.
+      out.writeln('pub_relay $pubRelayVersion');
+      _describeConfig(
+        config,
+        out,
+        source: loaded.source,
+        envFile: context.envFile,
+      );
+
       final PubRelayServer server;
       try {
         server = await PubRelayServer.start(config);
@@ -603,30 +613,17 @@ class _ServeCommand extends Command<int> {
         err.writeln('Cannot start: $e');
         return ExitCodes.config;
       } on SocketException catch (e) {
-        err.writeln(
-          'Cannot listen on ${config.server.host}:${config.server.port}: '
-          '${e.osError?.message ?? e.message}',
-        );
+        err.writeln(_listenFailure(config, e));
         return ExitCodes.unavailable;
       } on Exception catch (e) {
         err.writeln('Cannot start: ${redactor.redact('$e')}');
         return ExitCodes.unavailable;
       }
 
-      final listening = Uri(
-        scheme: 'http',
-        host: config.server.host,
-        port: server.port,
-        path: '/',
-      );
-      out.writeln('pub_relay $pubRelayVersion');
-      _describeConfig(
-        config,
-        out,
-        source: loaded.source,
-        envFile: context.envFile,
-        listening: listening,
-      );
+      // Port 0 asks for any free port: the one chosen is only known now.
+      if (config.server.port == 0) {
+        out.writeln('  Port:        ${server.port} (chosen at start)');
+      }
       out
         ..writeln(
           '  Cached:      ${server.store.blobCount} file(s), '
@@ -649,6 +646,31 @@ class _ServeCommand extends Command<int> {
     } finally {
       await logSubscription.cancel();
     }
+  }
+
+  /// The message for a listening socket [config] could not open, with what
+  /// to do about the common causes: the address is taken (often by another
+  /// pub_relay, such as the installed service), or not this machine's.
+  static String _listenFailure(RelayConfig config, SocketException e) {
+    final address = '${config.server.host}:${config.server.port}';
+    final reason = (e.osError?.message ?? e.message).replaceFirst(
+      RegExp(r'\.+$'),
+      '',
+    );
+    // EADDRINUSE (macOS 48, Linux 98, Windows 10048); within one Dart
+    // process a second bind fails with its own "binding multiple times".
+    final inUse =
+        const {48, 98, 10048}.contains(e.osError?.errorCode) ||
+        reason.toLowerCase().contains('in use') ||
+        reason.contains('binding multiple times');
+    return inUse
+        ? 'Cannot listen on $address: $reason.\n'
+              'Another program is using that port: maybe another pub_relay, '
+              'or the pub_relay service (`pub_relay service status`). Stop '
+              'it, or choose another port with --port or server.port.'
+        : 'Cannot listen on $address: $reason.\n'
+              'Check that ${config.server.host} is an address of this machine '
+              '(--host or server.host), and that the port may be used.';
   }
 
   /// Completes on [stopSignal], or on SIGINT/SIGTERM.
