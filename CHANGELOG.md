@@ -5,6 +5,13 @@
 - **`pub_relay check-config` is now `pub_relay config check`.** It works
   exactly as before, with the same options and exit codes. Update scripts
   and CI steps that call `check-config`.
+- **The `cache` commands now check how tokens are configured.** They still
+  read no token, so a token missing on this machine stops nothing. But a
+  token configured wrongly in the file is now reported, where before it
+  was only caught when the relay started: two of `token`/`token_env`/
+  `token_file`, an unknown `token_from`, an inline `token:` without
+  `security.allow_inline_secrets`, or an inline client token under 16
+  characters.
 
 ### Added
 

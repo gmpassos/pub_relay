@@ -163,6 +163,9 @@ class ConfigWizardView {
         _section = WizardSection.upstreams;
         _list.selected = _packagesOf;
       } else {
+        // Leaving a list for the menu ends the guided walk, as Esc in a
+        // section form does.
+        _guided = false;
         _screen = _Screen.menu;
       }
     } else if (key.type == KeyType.enter) {
@@ -266,6 +269,16 @@ class ConfigWizardView {
       _screen = _Screen.menu;
     }
     _openSection(next);
+  }
+
+  /// Asks to quit from anywhere (Ctrl-Q): closes an open form or dialog,
+  /// then quits, asking first when there are unsaved changes.
+  void requestQuit() {
+    _form = null;
+    _pager = null;
+    _afterPager = null;
+    _confirm = null;
+    _quit();
   }
 
   void _quit() {
@@ -444,8 +457,12 @@ class ConfigWizardView {
           if (u is Map && u['git'] is Map && (u['git'] as Map)['source'] == id)
             '${u['id']}',
       ];
+      final scopes = _replaceInTokenScopes(id, null);
+      if (scopes.isNotEmpty) {
+        note = ' Also removed it from ${scopes.join(', ')}.';
+      }
       if (users.isNotEmpty) {
-        note = ' Still used by ${users.join(', ')}: change or remove them.';
+        note += ' Still used by ${users.join(', ')}: change or remove them.';
       }
     }
     _setMessage('Removed $id.$note', isError: note.contains('Still'));
@@ -478,24 +495,34 @@ class ConfigWizardView {
       _doc.remove(const ['default_upstream']);
       notes.add('default_upstream');
     }
+    notes.addAll(_replaceInTokenScopes(id, null));
+    return notes.isEmpty ? '' : ' Also removed it from ${notes.join(', ')}.';
+  }
+
+  /// Replaces [from] with [to] (or removes it, with `null`) in every client
+  /// token's `upstreams` scope, which names upstreams and git sources.
+  /// Returns a note per token changed.
+  ///
+  /// A scope is kept as a list, even an empty one: dropping the key would
+  /// widen the token to every upstream.
+  List<String> _replaceInTokenScopes(String from, String? to) {
+    final notes = <String>[];
     final tokens = _doc.listAt(const ['auth', 'tokens']);
     for (var i = 0; i < tokens.length; i++) {
       final t = tokens[i];
       if (t is Map &&
           t['upstreams'] is List &&
-          (t['upstreams'] as List).contains(id)) {
-        // Kept as a (possibly empty) list: dropping the key would widen the
-        // token to every upstream.
-        _doc.set([
-          'auth',
-          'tokens',
-          i,
-          'upstreams',
-        ], [...(t['upstreams'] as List)]..remove(id));
+          (t['upstreams'] as List).contains(from)) {
+        _doc.set(
+          ['auth', 'tokens', i, 'upstreams'],
+          [
+            for (final id in t['upstreams'] as List) id == from ? to : id,
+          ].nonNulls.toList(),
+        );
         notes.add('the scope of token ${t['name']}');
       }
     }
-    return notes.isEmpty ? '' : ' Also removed it from ${notes.join(', ')}.';
+    return notes;
   }
 
   /// After an upstream (or, with [gitSource], a git source) is renamed from
@@ -513,6 +540,7 @@ class ConfigWizardView {
           _doc.set(['upstreams', i, 'git', 'source'], to);
         }
       }
+      _replaceInTokenScopes(from, to);
       return;
     }
     final routes = _doc.listAt(const ['routes']);
@@ -530,18 +558,7 @@ class ConfigWizardView {
     if (_doc.get(const ['default_upstream']) == from) {
       _doc.set(const ['default_upstream'], to);
     }
-    final tokens = _doc.listAt(const ['auth', 'tokens']);
-    for (var i = 0; i < tokens.length; i++) {
-      final t = tokens[i];
-      if (t is Map &&
-          t['upstreams'] is List &&
-          (t['upstreams'] as List).contains(from)) {
-        _doc.set(
-          ['auth', 'tokens', i, 'upstreams'],
-          [for (final id in t['upstreams'] as List) id == from ? to : id],
-        );
-      }
-    }
+    _replaceInTokenScopes(from, to);
   }
 
   // ----------------------------------------------------------------- forms
@@ -600,13 +617,19 @@ class ConfigWizardView {
       switch (f.kind) {
         case FieldKind.boolean:
         case FieldKind.choice:
-          final choices = _choicesOf(f);
           final value = preset[f.key] ?? (current == null ? null : '$current');
+          // A stored value the table does not list (an alias the loader
+          // accepts, such as `level: warn`) is offered as is: showing it as
+          // "(default)" would silently delete it on submit.
+          final choices = [
+            ..._choicesOf(f),
+            if (value != null && !_choicesOf(f).contains(value)) value,
+          ];
           out.add(
             FormField.choice(
               f.label,
               choices,
-              value: choices.contains(value) ? value : choices.first,
+              value: value ?? choices.first,
               help: _help(f),
               key: f.key,
             ),
@@ -708,9 +731,15 @@ class ConfigWizardView {
       final field = byKey(f.key);
       if (field == null) continue; // hidden (advanced) and unset
       final text = field.value;
-      if ((f.kind == FieldKind.boolean || f.kind == FieldKind.choice) &&
-          text == '(default)') {
-        values[f.key] = null;
+      if (f.kind == FieldKind.boolean || f.kind == FieldKind.choice) {
+        // A choice field only offers valid values, plus a stored one the
+        // table does not list, which is kept as it is.
+        values[f.key] = switch (text) {
+          '(default)' => null,
+          'true' when f.kind == FieldKind.boolean => true,
+          'false' when f.kind == FieldKind.boolean => false,
+          _ => text,
+        };
         continue;
       }
       final parsed = f.parse(text);
@@ -723,6 +752,8 @@ class ConfigWizardView {
   }
 
   /// Writes [values] of [group] at [base]: set, or removed when `null`.
+  /// A value equal to what is stored is not written, so a submit only
+  /// touches the keys that changed (their formatting and quoting stay).
   void _write(
     FieldGroup group,
     List<Object> base,
@@ -730,6 +761,7 @@ class ConfigWizardView {
   ) {
     for (final MapEntry(:key, :value) in values.entries) {
       final f = group.field(key);
+      if (_sameValue(_currentValue(group, f, base), value)) continue;
       if (identical(group, ConfigFields.route) && key == 'upstream') {
         final ids = value as List<Object?>? ?? const [];
         if (ids.length == 1) {
@@ -744,6 +776,23 @@ class ConfigWizardView {
       final path = f.pathUnder(base);
       value == null ? _doc.remove(path) : _doc.set(path, value);
     }
+  }
+
+  /// Whether the stored value [a] and the form's value [b] are the same,
+  /// comparing lists by their items. A one-item list equals its single
+  /// value, as a route's `upstream` field reads `upstream: x` as `[x]`.
+  static bool _sameValue(Object? a, Object? b) {
+    List<Object?> listOf(Object? v) => v is List ? v : [v];
+    if (a is List || b is List) {
+      final x = listOf(a);
+      final y = listOf(b);
+      if (x.length != y.length) return false;
+      for (var i = 0; i < x.length; i++) {
+        if (x[i] != y[i]) return false;
+      }
+      return true;
+    }
+    return a == b;
   }
 
   /// Applies the secret choice ([source], [text]) of field [f] at [base];
@@ -795,9 +844,17 @@ class ConfigWizardView {
         final file = text.isEmpty
             ? p.join(home, 'tokens', '${tokenName ?? 'client'}.token')
             : text;
-        session.pendingSecrets
-          ..removeWhere((s) => s.file == file)
-          ..add(PendingSecret.file(file, generateClientToken()));
+        // Written where the loader will read it: relative to the config.
+        final resolved = session.resolveTokenFile(file);
+        if (session.fileExists(resolved)) {
+          error =
+              '$resolved already exists (it may hold a token in use); choose '
+              'a new file, or delete it first';
+        } else {
+          session.pendingSecrets
+            ..removeWhere((s) => s.file == resolved)
+            ..add(PendingSecret.file(resolved, generateClientToken()));
+        }
         (setKey, set) = ('token_file', file);
     }
     if (error != null) return error;
@@ -843,9 +900,37 @@ class ConfigWizardView {
     );
   }
 
+  /// Runs [change], which edits the document and may add pending secrets,
+  /// as one step: when it returns an error, the document and the pending
+  /// secrets are put back as they were, so a submit that fails (and is
+  /// retried) leaves nothing behind, such as a half-written new item.
+  /// Returns whether it succeeded; the error is shown.
+  bool _transaction(String? Function() change) {
+    final text = session.document.text;
+    final pending = [...session.pendingSecrets];
+    final error = change();
+    if (error == null) return true;
+    session.document.replaceText(text);
+    session.pendingSecrets
+      ..clear()
+      ..addAll(pending);
+    _setMessage(error, isError: true);
+    return false;
+  }
+
   /// Opens the form of a list item of [group] (`null`: a new one at the
   /// end of the current list).
-  void _openItemForm(FieldGroup group, int? index, String title) {
+  ///
+  /// With [keepPubDev], adding the first explicit upstream to a file that
+  /// lists none also writes the implicit `pub-dev` one, which the new list
+  /// would otherwise replace. [after] runs once a submit succeeded.
+  void _openItemForm(
+    FieldGroup group,
+    int? index,
+    String title, {
+    bool keepPubDev = false,
+    void Function(List<FormField> fields)? after,
+  }) {
     final base = index == null ? null : [..._listPath, index];
     final oldId = index == null ? null : _doc.get([...base!, 'id']);
     _form = Form(
@@ -859,16 +944,20 @@ class ConfigWizardView {
           _setMessage(parsed.error!, isError: true);
           return false;
         }
-        final target = base ?? [..._listPath, _appendItem(_listPath)];
-        _write(group, target, parsed.values);
-        for (final MapEntry(key: key, value: (source, text))
-            in parsed.secrets.entries) {
-          final error = _writeSecret(group.field(key), target, source, text);
-          if (error != null) {
-            _setMessage(error, isError: true);
-            return false;
+        final ok = _transaction(() {
+          if (keepPubDev && base == null && _doc.get(_listPath) is! List) {
+            _doc.append(_listPath, {'id': 'pub-dev', 'url': 'https://pub.dev'});
           }
-        }
+          final target = base ?? [..._listPath, _appendItem(_listPath)];
+          _write(group, target, parsed.values);
+          for (final MapEntry(key: key, value: (source, text))
+              in parsed.secrets.entries) {
+            final error = _writeSecret(group.field(key), target, source, text);
+            if (error != null) return error;
+          }
+          return null;
+        });
+        if (!ok) return false;
         final newId = parsed.values['id'];
         if (oldId != null && newId != null && oldId != newId) {
           _renameReferences(
@@ -880,6 +969,7 @@ class ConfigWizardView {
         _setMessage(
           '${index == null ? 'Added' : 'Updated'} ${newId ?? title}.',
         );
+        after?.call(fields);
         return true;
       },
     );
@@ -892,33 +982,15 @@ class ConfigWizardView {
     return index;
   }
 
-  void _openUpstreamForm(int? index) {
-    final adding = index == null;
-    final hadList = _doc.get(const ['upstreams']) is List;
-    _openItemForm(ConfigFields.upstream, index, 'Hosted upstream');
-    if (!adding) return;
-    final form = _form!;
-    // Adding the first explicit upstream replaces the implicit pub.dev one:
-    // keep it, so adding OnePub does not silently drop pub.dev.
-    final submit = form.onSubmit;
-    _form = Form(
-      title: form.title,
-      hint: form.hint,
-      labelWidth: form.labelWidth,
-      fields: form.fields,
-      onSubmit: (fields) async {
-        if (!hadList) {
-          _doc.append(
-            const ['upstreams'],
-            {'id': 'pub-dev', 'url': 'https://pub.dev'},
-          );
-        }
-        if (!await submit(fields)) return false;
-        _offerRoute(fields);
-        return true;
-      },
-    );
-  }
+  /// Adding the first explicit upstream (hosted or git) keeps the implicit
+  /// pub.dev one, so adding OnePub does not silently drop pub.dev.
+  void _openUpstreamForm(int? index) => _openItemForm(
+    ConfigFields.upstream,
+    index,
+    'Hosted upstream',
+    keepPubDev: true,
+    after: index == null ? _offerRoute : null,
+  );
 
   /// After an upstream is added: offers a `/<id>/` route, when the routes
   /// are listed explicitly (otherwise every upstream gets one implicitly).
@@ -937,33 +1009,32 @@ class ConfigWizardView {
     });
   }
 
-  void _openGitViewForm(int? index) {
-    final adding = index == null;
-    _openItemForm(ConfigFields.gitView, index, 'Git packages upstream');
-    if (!adding) return;
-    final submit = _form!.onSubmit;
-    final form = _form!;
-    _form = Form(
-      title: form.title,
-      hint: form.hint,
-      labelWidth: form.labelWidth,
-      fields: form.fields,
-      onSubmit: (fields) async {
-        if (!await submit(fields)) return false;
-        _offerRoute(fields);
-        _setMessage(
-          'Added. Select it and press p to list its packages, or set a '
-          'convention.',
-        );
-        return true;
-      },
-    );
-  }
+  void _openGitViewForm(int? index) => _openItemForm(
+    ConfigFields.gitView,
+    index,
+    'Git packages upstream',
+    keepPubDev: true,
+    after: index != null
+        ? null
+        : (fields) {
+            _offerRoute(fields);
+            _setMessage(
+              'Added. Select it and press p to list its packages, or set a '
+              'convention.',
+            );
+          },
+  );
 
   void _openRouteForm(int? index) =>
       _openItemForm(ConfigFields.route, index, 'Route');
 
-  void _openClientTokenForm(int? index, {bool generate = false}) {
+  /// Opens the client token form; [then] runs after a successful submit
+  /// (the guided walk continues from there).
+  void _openClientTokenForm(
+    int? index, {
+    bool generate = false,
+    void Function()? then,
+  }) {
     final group = ConfigFields.clientToken;
     final base = index == null ? null : <Object>['auth', 'tokens', index];
     _form = Form(
@@ -987,26 +1058,26 @@ class ConfigWizardView {
           _setMessage('A client token needs a source.', isError: true);
           return false;
         }
-        final target =
-            base ??
-            <Object>[
-              'auth',
-              'tokens',
-              _appendItem(const ['auth', 'tokens']),
-            ];
-        _write(group, target, parsed.values);
         final name = '${parsed.values['name']}';
-        final error = _writeSecret(
-          group.field(''),
-          target,
-          source,
-          text,
-          tokenName: name,
-        );
-        if (error != null) {
-          _setMessage(error, isError: true);
-          return false;
-        }
+        final ok = _transaction(() {
+          final target =
+              base ??
+              <Object>[
+                'auth',
+                'tokens',
+                _appendItem(const ['auth', 'tokens']),
+              ];
+          _write(group, target, parsed.values);
+          return _writeSecret(
+            group.field(''),
+            target,
+            source,
+            text,
+            tokenName: name,
+          );
+        });
+        if (!ok) return false;
+        if (then != null) scheduleMicrotask(then);
         final pending = session.pendingSecrets.lastOrNull;
         _setMessage(
           source.startsWith('generate') && pending != null
@@ -1068,7 +1139,12 @@ class ConfigWizardView {
       hint:
           '$exposure makes the relay reachable by others. y = generate a '
           'client token · n = later (Client auth)',
-      onYes: () async => _openClientTokenForm(null, generate: true),
+      // In guided mode the walk goes on after the token (Cache next).
+      onYes: () async => _openClientTokenForm(
+        null,
+        generate: true,
+        then: () => _advanceFrom(WizardSection.server),
+      ),
       onNo: () => _advanceFrom(WizardSection.server),
     );
     return true;
@@ -1116,10 +1192,10 @@ class ConfigWizardView {
         'Warnings (fix before starting the relay):',
         for (final w in validation.warnings) '  - $w',
       ],
-      if (session.pendingSecrets.isNotEmpty) ...[
+      if (session.pendingInUse.isNotEmpty) ...[
         '',
         'Generated tokens, written on save:',
-        for (final s in session.pendingSecrets) '  - ${s.where}',
+        for (final s in session.pendingInUse) '  - ${s.where}',
       ],
       '',
       'Changes:',
@@ -1374,12 +1450,12 @@ class ConfigWizardApp {
     Future<void> dispatch(List<KeyEvent> keys) async {
       input.pause();
       for (final key in keys) {
-        if (key.isCtrl('c')) {
-          done.complete();
-          break;
-        }
         try {
-          await view.handleKey(key);
+          if (key.isCtrl('q')) {
+            view.requestQuit();
+          } else {
+            await view.handleKey(key);
+          }
         } on Object catch (e) {
           view._setMessage('Unexpected error: $e', isError: true);
         }

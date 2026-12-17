@@ -25,7 +25,10 @@ class FakeBackend implements DashboardBackend {
   Uri get relayUrl => Uri.parse('http://127.0.0.1:8888/');
 
   @override
-  String? get configPath => '/tmp/fake/pub_relay.yaml';
+  String? configPath = '/tmp/fake/pub_relay.yaml';
+
+  @override
+  String? get editTarget => configPath ?? '/tmp/fake/new.yaml';
 
   @override
   Future<RelaySnapshot> relayStatus() async {
@@ -146,8 +149,11 @@ class FakeBackend implements DashboardBackend {
   @override
   Future<int> editConfig() async {
     editCount++;
+    if (editFails) throw StateError('cannot run nope: not found');
     return 0;
   }
+
+  bool editFails = false;
 }
 
 void main() {
@@ -245,8 +251,23 @@ void main() {
     );
     await press([Keys.enter, 'c']);
     expect(backend.calls, contains('run cache clean --dry-run'));
+    // The list comes first and can be scrolled; Enter there only closes it.
+    expect(screen(), contains('Clean: what would be deleted'));
+    await press([Keys.down, Keys.enter]);
+    expect(backend.calls, isNot(contains('run cache clean')));
+    expect(screen(), contains('Clean the cache?'));
     await press(['y']);
     expect(backend.calls, contains('run cache clean'));
+  });
+
+  test('Cache with the built-in defaults: no --config is passed', () async {
+    backend.configPath = null;
+    await start();
+    await press(['2', 'v']);
+    expect(backend.calls, contains('run cache verify pub-dev'));
+    await press([Keys.enter, '4']);
+    expect(backend.calls, contains('run config check'));
+    expect(screen(), contains('built-in defaults'));
   });
 
   test('Cache: a cache that cannot be opened', () async {
@@ -305,6 +326,28 @@ void main() {
     expect(screen(), contains('Configuration wizard'));
     await press(['q']);
     expect(screen(), contains('Wizard closed without saving.'));
+
+    // Ctrl-Q in the wizard asks before discarding changes, and closes only
+    // the wizard.
+    backend.session = ConfigSession(
+      path: '/tmp/fake/pub_relay.yaml',
+      document: ConfigDocument('logging:\n  level: info\n'),
+      isNew: true,
+      environment: const {},
+      home: null,
+    );
+    await press(['w']);
+    expect(screen(), contains('Host:')); // a new file: guided, Server form
+    term.send(Keys.ctrl('q'));
+    await pump(12);
+    expect(screen(), contains('Quit without saving?'));
+    await press(['y']);
+    expect(screen(), contains('Wizard closed without saving.'));
+
+    // An editor that cannot start is reported.
+    backend.editFails = true;
+    await press(['e']);
+    expect(screen(), contains('cannot run nope'));
   });
 
   test('q quits', () async {

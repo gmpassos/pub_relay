@@ -97,9 +97,13 @@ RelayConfig loadRelayConfig(
 /// configuration file at all.
 ///
 /// With [resolveSecrets] `false`, tokens are not read: every secret is a
-/// placeholder that must not be used. That is for commands that need the
-/// layout of a configuration but no credentials (`pub_relay cache`), so a
-/// token that is missing on this machine does not stop them.
+/// placeholder that must not be used, though its source still names where
+/// the token would come from. That is for commands that need the layout of
+/// a configuration but no credentials (`pub_relay cache`, `config show`,
+/// the wizard), so a token that is missing on this machine does not stop
+/// them. How each token is configured is still checked (exactly one of the
+/// token keys, a known `token_from`, inline tokens allowed and long
+/// enough): those are mistakes in the file, not on the machine.
 RelayConfig parseRelayConfig(
   String yamlText, {
   Uri? sourceUrl,

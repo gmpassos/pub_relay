@@ -160,7 +160,7 @@ auth:
       expect(out, contains('Wrote ${defaultConfig()}'));
       final text = File(defaultConfig()).readAsStringSync();
       expect(text, contains('port: 8888'));
-      expect(text, contains('prefix: /onepub/'));
+      expect(text, contains('prefix: "/onepub/"'));
       expect((await run(['config', 'check'])).$1, 0);
     });
 
@@ -201,6 +201,15 @@ auth:
       expect(code, ExitCodes.config);
       expect(err, contains('must be lowercase'));
       expect(File(defaultConfig()).existsSync(), isFalse);
+      // YAML syntax in an id is a bad id, not a crash.
+      final (yamlCode, _, yamlErr) = await run([
+        'config',
+        'init',
+        '--upstream',
+        'a: b=https://x.example/',
+      ]);
+      expect(yamlCode, ExitCodes.config);
+      expect(yamlErr, contains('must be lowercase'));
     });
 
     test('needs somewhere to write', () async {
@@ -252,6 +261,17 @@ auth:
       ], editor: (_) async => 3);
       expect(code, ExitCodes.failure);
       expect(err, contains('exited with code 3'));
+    });
+
+    test('an editor that cannot start is reported', () async {
+      final (code, _, err) = await run(
+        ['config', 'edit'],
+        environment: {...env, 'EDITOR': 'no-such-editor'},
+        editor: (argv) =>
+            throw ProcessException(argv.first, argv.skip(1).toList(), 'nope'),
+      );
+      expect(code, ExitCodes.failure);
+      expect(err, contains('Cannot run no-such-editor'));
     });
   });
 
@@ -433,6 +453,16 @@ server:
       await Future<void>.delayed(const Duration(milliseconds: 200));
       await pump(40);
       expect(frameText(term.lastFrame), contains('needs a token'));
+      // No config file: the built-in defaults work in every tab.
+      term.sendKeys('2');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await pump(40);
+      expect(frameText(term.lastFrame), contains('0 upstream(s)'));
+      term.sendKeys('4');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await pump(40);
+      expect(frameText(term.lastFrame), contains('Configuration is valid.'));
+      expect(frameText(term.lastFrame), contains('built-in defaults'));
       term.sendKeys('q');
       expect((await running.timeout(const Duration(seconds: 5))).$1, 0);
     });

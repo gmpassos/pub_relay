@@ -29,9 +29,14 @@ class Wizard {
 
   String get screen => frameText(term.lastFrame);
 
-  /// Sends [keys] (strings are typed, lists are raw sequences) one by one.
+  /// Sends [keys] (strings are typed, lists are raw sequences, `#esc` is a
+  /// bare Escape) one by one.
   Future<void> press(List<Object> keys) async {
     for (final key in keys) {
+      if (key == #esc) {
+        await escape();
+        continue;
+      }
       if (key is String) {
         term.sendKeys(key);
       } else {
@@ -84,7 +89,9 @@ void main() {
     await w.press(['ci']);
     await w.submitFromTop();
     expect(w.screen, contains('written to \$PUB_RELAY_TOKEN_CI'));
-    // Back to the menu (the token form ended the guided walk's branch).
+    // The guided walk goes on (Cache); Esc ends it, back at the menu.
+    expect(w.screen, contains('Directory:'));
+    await w.escape();
     await w.press(['s']);
     expect(w.screen, contains('Listening on 8080'));
     expect(w.screen, contains('\$PUB_RELAY_TOKEN_CI in pub_relay.env'));
@@ -263,6 +270,154 @@ void main() {
     expect(w.screen, contains('Advanced fields shown'));
     await w.press(['q']);
     await w.done; // nothing changed: quits at once
+  });
+
+  group('review fixes', () {
+    test('a failed submit leaves nothing behind (upstreams)', () async {
+      final s = session('logging:\n  level: info\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 4; i++) Keys.down, Keys.enter, 'a']);
+      await w.submitFromTop(); // hosted repository
+      await w.submitFromTop(); // no id: refused
+      expect(w.screen, contains('Id is required'));
+      expect(s.document.get(['upstreams']), isNull);
+      await w.press([Keys.home, 'onepub', Keys.down, 'https://o.example/']);
+      await w.submitFromTop();
+      // pub.dev was kept once, and the new upstream added once.
+      expect(
+        [
+          for (final u in s.document.listAt(['upstreams'])) (u as Map)['id'],
+        ],
+        ['pub-dev', 'onepub'],
+      );
+      await w.press([#esc, 'q', 'y']);
+      await w.done;
+    });
+
+    test('a failed submit leaves nothing behind (client tokens)', () async {
+      final s = session('server:\n  port: 8080\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
+      await w.press(['ci', Keys.down, Keys.right]); // env var, no name
+      await w.submitFromTop();
+      expect(w.screen, contains('is not a valid environment variable name'));
+      expect(s.document.get(['auth']), isNull);
+      await w.press([Keys.home, Keys.down, Keys.down, 'CI_TOKEN']);
+      await w.submitFromTop();
+      expect(s.document.listAt(['auth', 'tokens']), [
+        {'name': 'ci', 'token_env': 'CI_TOKEN'},
+      ]);
+      await w.press([Keys.home, 'x', 'y', #esc]);
+      await w.press(['q', 'y']);
+      await w.done;
+    });
+
+    test('a git view as the first upstream keeps pub.dev', () async {
+      final s = session('git:\n  sources: []\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 4; i++) Keys.down, Keys.enter, 'a']);
+      await w.press([Keys.right]);
+      await w.submitFromTop(); // git packages
+      await w.press(['acme', Keys.down, 'gh']);
+      await w.submitFromTop();
+      expect(
+        [
+          for (final u in s.document.listAt(['upstreams'])) (u as Map)['id'],
+        ],
+        ['pub-dev', 'acme'],
+      );
+      await w.press([#esc, 'q', 'y']);
+      await w.done;
+    });
+
+    test('a value the table does not list is kept, untouched', () async {
+      const text = 'logging:\n  level: warn # quiet\n';
+      final s = session(text)..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([Keys.down, Keys.down, Keys.enter]);
+      expect(w.screen, contains('warn'));
+      await w.submitFromTop();
+      expect(s.document.text, text);
+      expect(s.hasChanges, isFalse);
+      await w.press(['q']);
+      await w.done;
+    });
+
+    test('renaming and removing a git source updates token scopes', () async {
+      final s = session('''
+git:
+  sources:
+    - id: gh
+      url: https://github.com
+      repositories: [acme/*]
+auth:
+  tokens:
+    - name: ci
+      token_env: CI_TOKEN
+      upstreams: [gh]
+''')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 6; i++) Keys.down, Keys.enter]);
+      await w.press([Keys.enter, Keys.backspace, Keys.backspace, 'github']);
+      await w.submitFromTop();
+      expect(s.document.get(['auth', 'tokens', 0, 'upstreams']), ['github']);
+      await w.press(['x', 'y']);
+      expect(w.screen, contains('the scope of token ci'));
+      expect(s.document.get(['auth', 'tokens', 0, 'upstreams']), isEmpty);
+      await w.press([#esc, 'q', 'y']);
+      await w.done;
+    });
+
+    test('generating into an existing token file is refused', () async {
+      final existing = File(p.join(dir.path, 'tokens', 'alice.token'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('in-use\n');
+      final s = session('server:\n  port: 8080\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
+      await w.press(['alice', Keys.down]);
+      await w.press([Keys.right, Keys.right, Keys.right, Keys.right]);
+      await w.submitFromTop();
+      expect(w.screen, contains('already exists'));
+      expect(s.document.get(['auth']), isNull);
+      expect(s.pendingSecrets, isEmpty);
+      expect(existing.readAsStringSync(), 'in-use\n');
+      await w.press([#esc, #esc, 'q']);
+      await w.done;
+    });
+
+    test('a generated token that was removed again is not written', () async {
+      final s = session('server:\n  port: 8080\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
+      await w.press(['ci', Keys.down, Keys.right, Keys.right, Keys.right]);
+      await w.submitFromTop(); // generate → env var
+      expect(s.pendingSecrets, hasLength(1));
+      await w.press([Keys.home, 'x', 'y', #esc]);
+      await w.press(['s']);
+      expect(w.screen, isNot(contains('Generated tokens')));
+      await w.press([Keys.enter, 'y']);
+      await w.done;
+      expect(File(envFilePath(dir.path)).existsSync(), isFalse);
+    });
+
+    test('a relative token file is written next to the config', () async {
+      final s = session('server:\n  port: 8080\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
+      await w.press(['bob', Keys.down]);
+      await w.press([Keys.right, Keys.right, Keys.right, Keys.right]);
+      await w.press([Keys.down, 'secrets/bob.token']);
+      await w.submitFromTop();
+      expect(
+        s.document.get(['auth', 'tokens', 0, 'token_file']),
+        'secrets/bob.token',
+      );
+      await w.press([#esc, 's', Keys.enter, 'y']);
+      await w.done;
+      final file = File(p.join(dir.path, 'secrets', 'bob.token'));
+      expect(file.readAsStringSync().trim(), hasLength(64));
+    });
   });
 
   group('lineDiff', () {

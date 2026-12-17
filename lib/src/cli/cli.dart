@@ -140,14 +140,7 @@ Future<int> runCli(
   final context = _CliContext(
     out: out ?? stdout,
     err: errSink,
-    environment: {
-      // The home was already chosen to find this file: a PUB_RELAY_HOME in
-      // it would point every later lookup somewhere else, so it is ignored.
-      for (final MapEntry(:key, :value)
-          in envFile?.values.entries ?? const <MapEntry<String, String>>[])
-        if (key != pubRelayHomeEnvVar) key: value,
-      ...baseEnvironment,
-    },
+    environment: _withEnvFile(baseEnvironment, envFile),
     baseEnvironment: baseEnvironment,
     envFile: envFile,
     onServerStarted: onServerStarted,
@@ -209,6 +202,19 @@ Future<int> runCli(
     return ExitCodes.usage;
   }
 }
+
+/// The environment commands see: [base] (the real environment) over the
+/// variables of [envFile]. The home was already chosen to find the file: a
+/// `PUB_RELAY_HOME` in it would point every later lookup somewhere else, so
+/// it is ignored. Used by [runCli], and by the dashboard to re-read the env
+/// file after the wizard wrote to it.
+Map<String, String> _withEnvFile(Map<String, String> base, EnvFile? envFile) =>
+    {
+      for (final MapEntry(:key, :value)
+          in envFile?.values.entries ?? const <MapEntry<String, String>>[])
+        if (key != pubRelayHomeEnvVar) key: value,
+      ...base,
+    };
 
 /// Reads the env file of the pub_relay home that [environment] selects, or
 /// returns `null` when there is none. Malformed lines are reported on [err]

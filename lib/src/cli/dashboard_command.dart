@@ -38,10 +38,6 @@ class _DashboardCommand extends Command<int> {
     final timeout = parseDuration(args['timeout']);
     if (interval == null) usageException('--interval: invalid duration');
     if (timeout == null) usageException('--timeout: invalid duration');
-    final lookup = _lookupConfigFile(
-      args['config'] as String?,
-      context.environment,
-    );
     // The relay to watch: --url or $PUB_RELAY_URL, else the one this
     // configuration describes.
     Uri? relayUrl;
@@ -59,9 +55,10 @@ class _DashboardCommand extends Command<int> {
       relayUrl: relayUrl,
       token: args['token'] as String? ?? context.environment[tokenEnvVar],
       timeout: timeout,
-      configPath: lookup.writeTarget,
+      explicitConfig: args['config'] as String?,
     );
-    return _runFullScreen(context, (terminal) async {
+    return _runFullScreen(context, (terminal, handoff) async {
+      backend.handoff = handoff;
       await DashboardApp(
         terminal: terminal,
         backend: backend,
@@ -80,21 +77,43 @@ class _CliDashboardBackend implements DashboardBackend {
   @override
   final Uri relayUrl;
 
-  @override
-  final String? configPath;
+  /// `--config`, or `null` to look the file up as the relay does.
+  final String? explicitConfig;
 
   /// The admin token for `/-/stats`, or `null`.
   final String? token;
 
   final Duration timeout;
 
+  /// Runs a program that takes over the terminal (the editor), with this
+  /// process's own stdin reading paused meanwhile; set by [_runFullScreen].
+  _TerminalHandoff handoff = _noHandoff;
+
   _CliDashboardBackend(
     this.context, {
     required this.relayUrl,
     required this.token,
     required this.timeout,
-    required this.configPath,
+    required this.explicitConfig,
   });
+
+  /// The lookup, done again on each use: the wizard or the editor may create
+  /// the file while the dashboard runs.
+  _ConfigLookup get _lookup =>
+      _lookupConfigFile(explicitConfig, context.environment);
+
+  /// The file in use; `null` for the built-in defaults. Commands get it as
+  /// `--config` only when there is one: an explicit `--config` naming a
+  /// missing file is an error, while the defaults work without a file.
+  @override
+  String? get configPath => _lookup.file?.absolute.path;
+
+  /// The file the wizard and the editor write: the file in use, else where
+  /// the default one would be created.
+  String? get _writeTarget => _lookup.writeTarget;
+
+  @override
+  String? get editTarget => _writeTarget;
 
   @override
   Future<RelaySnapshot> relayStatus() async {
@@ -154,11 +173,13 @@ class _CliDashboardBackend implements DashboardBackend {
     return loaded.config.cache.directory;
   }
 
-  /// `--config` for [_loadConfig], as parsed arguments.
+  /// `--config` for [_loadConfig], as parsed arguments (none for the
+  /// built-in defaults).
   ArgResults _configArgs() {
     final parser = ArgParser();
     _addConfigFileOption(parser);
-    return parser.parse([if (configPath != null) '--config=$configPath']);
+    final path = configPath;
+    return parser.parse([if (path != null) '--config=$path']);
   }
 
   @override
@@ -217,7 +238,7 @@ class _CliDashboardBackend implements DashboardBackend {
 
   @override
   ConfigSession openConfig() {
-    final path = configPath;
+    final path = _writeTarget;
     if (path == null) {
       throw StateError(
         'No configuration file to edit: pass --config, or set '
@@ -225,22 +246,43 @@ class _CliDashboardBackend implements DashboardBackend {
       );
     }
     final errors = StringBuffer();
-    final session = _openConfigSession(path, context, err: errors);
+    // The env file is read again: an earlier wizard save may have added a
+    // generated token to it.
+    final environment = _withEnvFile(
+      context.baseEnvironment,
+      _loadHomeEnvFile(context.baseEnvironment, StringBuffer()),
+    );
+    final session = _openConfigSession(
+      path,
+      context,
+      err: errors,
+      environment: environment,
+    );
     if (session == null) throw StateError('$errors'.trim());
     return session;
   }
 
   @override
   Future<int> editConfig() async {
-    final path = configPath;
+    final path = _writeTarget;
     if (path == null) return ExitCodes.config;
     if (!File(path).existsSync()) saveConfigFile(path, starterConfig());
-    return context.updateProcesses.runInherited([
-      ..._editorCommand(context.environment),
-      path,
-    ]);
+    final editor = _editorCommand(context.environment);
+    try {
+      return await handoff(
+        () => context.updateProcesses.runInherited([...editor, path]),
+      );
+    } on ProcessException catch (e) {
+      throw StateError('cannot run ${editor.first}: ${e.message}');
+    }
   }
 }
+
+/// Runs a program that takes over the terminal (see [_runFullScreen]).
+typedef _TerminalHandoff = Future<int> Function(Future<int> Function() run);
+
+/// The [_TerminalHandoff] when no real stdin is read (tests): runs as is.
+Future<int> _noHandoff(Future<int> Function() run) => run();
 
 /// The platform service manager with a silent logger, for commands the
 /// dashboard runs while it owns the screen.

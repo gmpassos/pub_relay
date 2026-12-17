@@ -65,6 +65,10 @@ class DashboardApp {
   Form? _form;
   Pager? _pager;
 
+  /// Runs when [_pager] closes: the clean confirmation, asked only after
+  /// the list of what would be deleted was read.
+  void Function()? _afterPager;
+
   /// The wizard, while it is open (it takes the Config tab's body).
   ConfigWizardView? _wizard;
 
@@ -197,6 +201,13 @@ class DashboardApp {
 
   Future<void> _handleKey(KeyEvent key) async {
     if (key.isCtrl('q')) {
+      // With the wizard open, Ctrl-Q quits the wizard first (asking before
+      // unsaved changes are discarded), not the whole dashboard.
+      if (_wizard case final wizard?) {
+        wizard.requestQuit();
+        if (wizard.done) await _closeWizard(wizard);
+        return;
+      }
       _finish();
       return;
     }
@@ -213,7 +224,12 @@ class DashboardApp {
       return;
     }
     if (_pager case final pager?) {
-      if (pager.handleKey(key, pageSize: _bodyHeight)) _pager = null;
+      if (pager.handleKey(key, pageSize: _bodyHeight)) {
+        _pager = null;
+        final after = _afterPager;
+        _afterPager = null;
+        after?.call();
+      }
       return;
     }
     if (_form case final form?) {
@@ -401,14 +417,14 @@ class DashboardApp {
         '--dry-run',
         ..._configArgs,
       ]);
-      _pager = Pager('Clean: what would be deleted', [
+      _pager = Pager('Clean: what would be deleted (Esc/q to continue)', [
         ..._lines(dryRun.out),
         ..._lines(dryRun.err),
       ]);
-      _confirm = Confirm(
+      // Asked once the list is closed, so the list can be scrolled and read.
+      _afterPager = () => _confirm = Confirm(
         title: 'Clean the cache?',
-        hint:
-            'Deletes the files listed (Esc closes the list) · y = clean · n = no',
+        hint: 'Deletes the files listed · y = clean · n = no',
         onYes: () async {
           await _runAndReport(['cache', 'clean', ..._configArgs], 'Cleaned');
           await _reload(DashboardTab.cache);
@@ -535,14 +551,23 @@ class DashboardApp {
       }
     } else if (_isChar(key, 'e')) {
       var code = 0;
+      String? failure;
       await _withTerminalReleased(() async {
-        code = await _backend.editConfig();
+        try {
+          code = await _backend.editConfig();
+        } on Object catch (e) {
+          failure = '$e';
+        }
       });
       await _reload(DashboardTab.config);
-      _setMessage(
-        code == 0 ? 'Edited.' : 'The editor exited with code $code.',
-        isError: code != 0,
-      );
+      if (failure case final message?) {
+        _setMessage(message, isError: true);
+      } else {
+        _setMessage(
+          code == 0 ? 'Edited.' : 'The editor exited with code $code.',
+          isError: code != 0,
+        );
+      }
     } else if (_isChar(key, 'c')) {
       await _reload(DashboardTab.config);
       _setMessage('Checked.');

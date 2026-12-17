@@ -54,10 +54,14 @@ abstract interface class DashboardBackend {
   /// The relay the Relay tab watches.
   Uri get relayUrl;
 
-  /// The configuration file in use (or that would be created), for display
-  /// and the commands run with `--config`; `null` for the built-in
-  /// defaults with no home to create one in.
+  /// The configuration file in use, passed to commands as `--config`;
+  /// `null` for the built-in defaults (no file).
   String? get configPath;
+
+  /// The file the wizard and the editor write: [configPath], else where the
+  /// default configuration would be created; `null` with nowhere to create
+  /// one.
+  String? get editTarget;
 
   /// Fetches the relay's health and statistics.
   Future<RelaySnapshot> relayStatus();
@@ -79,6 +83,7 @@ abstract interface class DashboardBackend {
   ConfigSession openConfig();
 
   /// Opens the configuration in the user's editor. The dashboard has
-  /// released the terminal for it. Returns the editor's exit code.
+  /// released the terminal for it. Returns the editor's exit code; throws
+  /// when the editor cannot be started.
   Future<int> editConfig();
 }

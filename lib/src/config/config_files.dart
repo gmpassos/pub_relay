@@ -11,26 +11,42 @@ import '../util/env_file.dart';
 
 /// Writes [text] to [path]: the current file (if any) is first copied to
 /// `<path>.bak`, then the new text is written to a temporary file next to it
-/// and renamed over [path], so a reader never sees a partial file.
+/// and renamed over the file, so a reader never sees a partial file.
+///
+/// A symlink at [path] is followed: its target is updated and the link
+/// stays (a config kept in a dotfiles repository). The new file gets the old
+/// one's permissions, so a private file (it may hold inline tokens) stays
+/// private.
 ///
 /// Returns the backup's path, or `null` when there was no file to back up.
 String? saveConfigFile(String path, String text) {
-  final file = File(path);
-  file.parent.createSync(recursive: true);
+  final link = File(path);
+  final target = link.existsSync()
+      ? File(link.resolveSymbolicLinksSync())
+      : link;
+  target.parent.createSync(recursive: true);
   String? backup;
-  if (file.existsSync()) {
+  int? mode;
+  if (target.existsSync()) {
     backup = '$path.bak';
-    file.copySync(backup);
+    target.copySync(backup);
+    mode = target.statSync().mode & 0x1ff; // rwxrwxrwx
   }
   final temp = File(
     p.join(
-      file.parent.path,
-      '.${p.basename(path)}.partial-${DateTime.now().microsecondsSinceEpoch}',
+      target.parent.path,
+      '.${p.basename(target.path)}.partial-'
+      '${DateTime.now().microsecondsSinceEpoch}',
     ),
   );
   try {
+    temp.writeAsStringSync('');
+    if (mode != null && !Platform.isWindows) {
+      // Restricted before the text is written, as the old file was.
+      Process.runSync('chmod', [mode.toRadixString(8), temp.path]);
+    }
     temp.writeAsStringSync(text, flush: true);
-    temp.renameSync(path);
+    temp.renameSync(target.path);
   } finally {
     if (temp.existsSync()) temp.deleteSync();
   }

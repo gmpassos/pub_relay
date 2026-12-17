@@ -330,10 +330,16 @@ class _ConfigEditCommand extends Command<int> {
     }
     final editor = _editorCommand(context.environment);
     while (true) {
-      final code = await context.updateProcesses.runInherited([
-        ...editor,
-        path,
-      ]);
+      final int code;
+      try {
+        code = await context.updateProcesses.runInherited([...editor, path]);
+      } on ProcessException catch (e) {
+        context.err.writeln(
+          'Cannot run ${editor.first}: ${e.message}. Set \$VISUAL or '
+          '\$EDITOR to your editor.',
+        );
+        return ExitCodes.failure;
+      }
       if (code != 0) {
         context.err.writeln('${editor.first} exited with code $code.');
         return ExitCodes.failure;
@@ -402,7 +408,7 @@ class _ConfigWizardCommand extends Command<int> {
     if (path == null) return ExitCodes.config;
     final session = _openConfigSession(path, context);
     if (session == null) return ExitCodes.config;
-    return _runFullScreen(context, (terminal) async {
+    return _runFullScreen(context, (terminal, _) async {
       final app = ConfigWizardApp(terminal: terminal, session: session);
       await app.run();
       return app.saved
@@ -414,11 +420,14 @@ class _ConfigWizardCommand extends Command<int> {
 
 /// Opens [path] for editing in the wizard, or reports why it cannot be
 /// (not YAML) on [err] (default: the context's stderr) and returns `null`.
+/// Tokens are checked against [environment] (default: the context's).
 ConfigSession? _openConfigSession(
   String path,
   _CliContext context, {
   StringSink? err,
+  Map<String, String>? environment,
 }) {
+  final env = environment ?? context.environment;
   final file = File(path);
   final exists = file.existsSync();
   try {
@@ -428,12 +437,9 @@ ConfigSession? _openConfigSession(
         exists ? file.readAsStringSync() : starterConfig(),
       ),
       isNew: !exists,
-      environment: context.environment,
-      home: pubRelayHome(environment: context.environment),
-      defaultCacheDirectory: _lookupConfigFile(
-        path,
-        context.environment,
-      ).defaultCacheDirectory,
+      environment: env,
+      home: pubRelayHome(environment: env),
+      defaultCacheDirectory: _lookupConfigFile(path, env).defaultCacheDirectory,
       describe: (config) {
         final summary = StringBuffer();
         _describeConfig(
@@ -457,13 +463,17 @@ ConfigSession? _openConfigSession(
 /// Runs a full-screen app ([body]) on the terminal: the injected one in
 /// tests, else the real TTY, which must be interactive. Prints [body]'s
 /// closing message after the screen is restored.
+///
+/// [body] also gets a [_TerminalHandoff] to run a program that takes over
+/// the terminal (an editor). The app must leave full-screen mode around it.
 Future<int> _runFullScreen(
   _CliContext context,
-  Future<String?> Function(TerminalDriver terminal) body,
+  Future<String?> Function(TerminalDriver terminal, _TerminalHandoff handoff)
+  body,
 ) async {
   final injected = context.terminal;
   if (injected != null) {
-    final message = await body(injected);
+    final message = await body(injected, _noHandoff);
     if (message != null) context.out.writeln(message);
     return ExitCodes.ok;
   }
@@ -471,20 +481,40 @@ Future<int> _runFullScreen(
     context.err.writeln('This command needs an interactive terminal.');
     return ExitCodes.usage;
   }
-  // One stdin subscription for the whole run, rebroadcast: the full-screen
-  // app and any terminal handoff (an editor, `less`) read from it, and stdin
-  // cannot be listened to twice.
+  // One stdin subscription for the whole run, rebroadcast: stdin cannot be
+  // listened to twice, and the app re-subscribes after each handoff.
   final input = StreamController<List<int>>.broadcast();
   final subscription = stdin.listen(
     input.add,
     onError: input.addError,
     onDone: input.close,
   );
+  final terminal = Terminal(inputOverride: input.stream);
+
+  // A program given the terminal reads the real stdin itself: this process
+  // stops reading it meanwhile, or the two would split the keystrokes.
+  Future<int> handoff(Future<int> Function() run) async {
+    subscription.pause();
+    try {
+      return await run();
+    } finally {
+      subscription.resume();
+    }
+  }
+
+  // Ctrl-C still sends SIGINT in raw mode. Restore the terminal (leave the
+  // alternate screen, echo and line mode back on) before exiting, or the
+  // shell is left unusable.
+  final sigint = ProcessSignal.sigint.watch().listen((_) {
+    terminal.leave();
+    exit(130);
+  });
   try {
-    final message = await body(Terminal(inputOverride: input.stream));
+    final message = await body(terminal, handoff);
     if (message != null) context.out.writeln(message);
     return ExitCodes.ok;
   } finally {
+    await sigint.cancel();
     await subscription.cancel();
     await input.close();
   }

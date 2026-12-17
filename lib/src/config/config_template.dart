@@ -55,10 +55,12 @@ String starterConfig({
     ..writeln('upstreams:')
     ..writeln('  - id: pub-dev')
     ..writeln('    url: https://pub.dev');
+  // Ids are quoted too: whatever the caller passes stays one string, and
+  // the loader then reports an invalid id instead of a YAML error.
   for (final u in upstreams) {
     out
       ..writeln()
-      ..writeln('  - id: ${u.id}')
+      ..writeln('  - id: ${_quoted(u.id)}')
       ..writeln('    url: ${_quoted(u.url)}')
       ..writeln('    # auth:')
       ..writeln('    #   mode: token')
@@ -71,8 +73,8 @@ String starterConfig({
     ..writeln('    upstream: pub-dev');
   for (final u in upstreams) {
     out
-      ..writeln('  - prefix: /${u.id}/')
-      ..writeln('    upstream: ${u.id}');
+      ..writeln('  - prefix: ${_quoted('/${u.id}/')}')
+      ..writeln('    upstream: ${_quoted(u.id)}');
   }
   out
     ..writeln()
