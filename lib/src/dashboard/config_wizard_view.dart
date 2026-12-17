@@ -706,12 +706,16 @@ class ConfigWizardView {
   /// Parses the submitted [fields] of [group]: the values to write by field
   /// key (`null` unsets) and the secret choices (source, text), or the first
   /// error.
+  ///
+  /// For an existing item ([base]), a field whose text is still what was
+  /// shown keeps its stored value as is: `metadata_ttl: 600` stays a number
+  /// rather than becoming the string "600".
   ({
     Map<String, Object?> values,
     Map<String, (String, String)> secrets,
     String? error,
   })
-  _parseForm(FieldGroup group, List<FormField> fields) {
+  _parseForm(FieldGroup group, List<FormField> fields, {List<Object>? base}) {
     FormField? byKey(String key) {
       for (final f in fields) {
         if (f.key == key) return f;
@@ -741,6 +745,13 @@ class ConfigWizardView {
           _ => text,
         };
         continue;
+      }
+      if (base != null) {
+        final current = _currentValue(group, f, base);
+        if (current != null && text == f.display(current)) {
+          values[f.key] = current;
+          continue;
+        }
       }
       final parsed = f.parse(text);
       if (parsed.error != null) {
@@ -833,6 +844,20 @@ class ConfigWizardView {
           error = '"$name" is not a valid environment variable name';
         } else if (session.envFile == null) {
           error = 'no pub_relay home for $envFileName; choose generate → file';
+        } else if (session.processEnvironment.containsKey(name)) {
+          // A variable of the real environment wins over pub_relay.env, so
+          // the generated value would never be used.
+          error =
+              '\$$name is set in the environment, which wins over '
+              '$envFileName; choose another name';
+        } else if (session.environment.containsKey(name) &&
+            _doc.get([...at, 'token_env']) != name) {
+          // Already in pub_relay.env: it may be another token in use. Only
+          // the variable this token already reads may be regenerated (a
+          // rotation).
+          error =
+              '\$$name is already set in $envFileName; choose another name '
+              '(only this token\'s own variable can be regenerated)';
         } else {
           session.pendingSecrets
             ..removeWhere((s) => s.envVar == name)
@@ -887,7 +912,7 @@ class ConfigWizardView {
         if (_guided) _guided = false;
       },
       onSubmit: (fields) async {
-        final parsed = _parseForm(group, fields);
+        final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {
           _setMessage(parsed.error!, isError: true);
           return false;
@@ -939,13 +964,17 @@ class ConfigWizardView {
       labelWidth: 17,
       fields: _formFields(group, base),
       onSubmit: (fields) async {
-        final parsed = _parseForm(group, fields);
+        final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {
           _setMessage(parsed.error!, isError: true);
           return false;
         }
         final ok = _transaction(() {
-          if (keepPubDev && base == null && _doc.get(_listPath) is! List) {
+          // Not when the new upstream is itself pub-dev (a mirror of it).
+          if (keepPubDev &&
+              base == null &&
+              _doc.get(_listPath) is! List &&
+              parsed.values['id'] != 'pub-dev') {
             _doc.append(_listPath, {'id': 'pub-dev', 'url': 'https://pub.dev'});
           }
           final target = base ?? [..._listPath, _appendItem(_listPath)];
@@ -1041,6 +1070,8 @@ class ConfigWizardView {
       title: index == null ? 'New client token' : 'Client token',
       hint: 'Enter on Submit saves · Esc cancels',
       labelWidth: 17,
+      // Esc ends the guided walk, as in every section form.
+      onCancel: () => _guided = false,
       fields: _formFields(
         group,
         base,
@@ -1048,7 +1079,7 @@ class ConfigWizardView {
         preset: generate ? const {'#from': 'generate → env var'} : const {},
       ),
       onSubmit: (fields) async {
-        final parsed = _parseForm(group, fields);
+        final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {
           _setMessage(parsed.error!, isError: true);
           return false;
@@ -1101,7 +1132,7 @@ class ConfigWizardView {
       labelWidth: 17,
       fields: _formFields(group, base),
       onSubmit: (fields) async {
-        final parsed = _parseForm(group, fields);
+        final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {
           _setMessage(parsed.error!, isError: true);
           return false;
@@ -1117,6 +1148,11 @@ class ConfigWizardView {
         final spec = extra.isEmpty
             ? values['repository']
             : {'repository': values['repository'], ...extra};
+        // A new or renamed package must not replace another one.
+        if (newName != name && _doc.mapAt(mapPath).containsKey(newName)) {
+          _setMessage('Package $newName is already listed.', isError: true);
+          return false;
+        }
         if (name != null && name != newName) _doc.remove([...mapPath, name]);
         _doc.set([...mapPath, newName], spec);
         _setMessage('${name == null ? 'Added' : 'Updated'} package $newName.');

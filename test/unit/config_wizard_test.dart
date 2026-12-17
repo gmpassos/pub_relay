@@ -65,12 +65,19 @@ void main() {
     configPath = p.join(dir.path, 'pub_relay.yaml');
   });
 
-  ConfigSession session(String? text) => ConfigSession(
-    path: configPath,
+  ConfigSession session(
+    String? text, {
+    String? path,
+    String? home,
+    Map<String, String> environment = const {},
+    Map<String, String> processEnvironment = const {},
+  }) => ConfigSession(
+    path: path ?? configPath,
     document: ConfigDocument(text ?? starterConfig()),
     isNew: text == null,
-    environment: const {},
-    home: dir.path,
+    environment: environment,
+    processEnvironment: processEnvironment,
+    home: home ?? dir.path,
     defaultCacheDirectory: p.join(dir.path, 'cache'),
     describe: (config) => ['Listening on ${config.server.port}'],
   );
@@ -402,7 +409,14 @@ auth:
     });
 
     test('a relative token file is written next to the config', () async {
-      final s = session('server:\n  port: 8080\n')..isNew = false;
+      // The config is not in the home, so "next to the config" and "in the
+      // home" are different places.
+      final elsewhere = p.join(dir.path, 'etc', 'pub_relay.yaml');
+      final s = session(
+        'server:\n  port: 8080\n',
+        path: elsewhere,
+        home: p.join(dir.path, 'home'),
+      )..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
       await w.press(['bob', Keys.down]);
@@ -415,8 +429,131 @@ auth:
       );
       await w.press([#esc, 's', Keys.enter, 'y']);
       await w.done;
-      final file = File(p.join(dir.path, 'secrets', 'bob.token'));
+      final file = File(p.join(dir.path, 'etc', 'secrets', 'bob.token'));
       expect(file.readAsStringSync().trim(), hasLength(64));
+      expect(
+        File(p.join(dir.path, 'home', 'secrets', 'bob.token')).existsSync(),
+        isFalse,
+      );
+    });
+
+    test('a generated env token never takes a variable in use', () async {
+      final s = session(
+        'server:\n  port: 8080\n',
+        environment: const {'ONEPUB_TOKEN': 'in-use', 'SHELL_TOKEN': 'x'},
+        processEnvironment: const {'SHELL_TOKEN': 'x'},
+      )..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
+      await w.press(['ci', Keys.down, Keys.right, Keys.right, Keys.right]);
+      await w.press([Keys.down, 'ONEPUB_TOKEN']);
+      await w.submitFromTop();
+      expect(w.screen, contains('already set in pub_relay.env'));
+      await w.press([Keys.home, Keys.down, Keys.down]);
+      await w.press([for (var i = 0; i < 12; i++) Keys.backspace]);
+      await w.press(['SHELL_TOKEN']);
+      await w.submitFromTop();
+      expect(w.screen, contains('set in the environment'));
+      expect(s.pendingSecrets, isEmpty);
+      expect(s.document.get(['auth']), isNull);
+      await w.press([#esc, #esc, 'q']);
+      await w.done;
+    });
+
+    test('a package cannot replace another one', () async {
+      final s = session('''
+upstreams:
+  - id: acme
+    git:
+      source: gh
+      packages:
+        tools: acme/tools
+        core: acme/core
+''')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 4; i++) Keys.down, Keys.enter, 'p']);
+      await w.press([Keys.enter]); // tools
+      await w.press([for (var i = 0; i < 5; i++) Keys.backspace, 'core']);
+      await w.submitFromTop();
+      expect(w.screen, contains('Package core is already listed.'));
+      expect(
+        s.document.get(['upstreams', 0, 'git', 'packages', 'tools']),
+        'acme/tools',
+      );
+      expect(
+        s.document.get(['upstreams', 0, 'git', 'packages', 'core']),
+        'acme/core',
+      );
+      await w.press([#esc, #esc, #esc, 'q']);
+      await w.done;
+    });
+
+    test('numbers shown unchanged are not rewritten as strings', () async {
+      const text = 'cache:\n  metadata_ttl: 600\n  max_archive_size: 1048576\n';
+      final s = session(text)..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press(['A', Keys.down, Keys.enter]); // advanced on, Cache
+      await w.submitFromTop();
+      expect(s.document.text, text);
+      await w.press(['q']);
+      await w.done;
+    });
+
+    test('adding pub-dev itself first does not duplicate it', () async {
+      final s = session('logging:\n  level: info\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 4; i++) Keys.down, Keys.enter, 'a']);
+      await w.submitFromTop(); // hosted
+      await w.press(['pub-dev', Keys.down, 'https://mirror.example/']);
+      await w.submitFromTop();
+      expect(s.document.listAt(['upstreams']), [
+        {'id': 'pub-dev', 'url': 'https://mirror.example/'},
+      ]);
+      await w.press([#esc, 'q', 'y']);
+      await w.done;
+    });
+
+    test('Esc in the offered token form ends the guided walk', () async {
+      final w = await Wizard.start(session(null));
+      await w.press(['0.0.0.0']);
+      await w.submitFromTop();
+      await w.press(['y']); // generate a token
+      expect(w.screen, contains('New client token'));
+      await w.escape();
+      await w.press([Keys.down, Keys.down, Keys.enter]); // Logging
+      await w.submitFromTop();
+      // Back at the menu, not walked on to Client auth.
+      expect(w.screen, contains('Configuration wizard'));
+      expect(w.screen, isNot(contains('n next')));
+      await w.press(['q', 'y']);
+      await w.done;
+    });
+
+    test('a failed save can be retried', () async {
+      // The home is a file, so writing pub_relay.env in it fails.
+      final notADir = File(p.join(dir.path, 'not-a-dir'))
+        ..writeAsStringSync('');
+      final s = session('server:\n  port: 8080\n', home: notADir.path)
+        ..isNew = false;
+      final tokenFile = p.join(dir.path, 'ci.token');
+      s.pendingSecrets
+        ..add(PendingSecret.file(tokenFile, 'a' * 64))
+        ..add(const PendingSecret.env('CI_TOKEN', 'b'));
+      s.document.set(
+        ['auth', 'tokens'],
+        [
+          {'name': 'ci', 'token_file': tokenFile},
+          {'name': 'ci2', 'token_env': 'CI_TOKEN'},
+        ],
+      );
+      await expectLater(s.save(), throwsA(anything));
+      expect(File(tokenFile).existsSync(), isTrue);
+      expect(File(configPath).existsSync(), isFalse);
+      // The written token file is no longer pending: a retry does not
+      // refuse it; the env token still is.
+      expect(s.pendingSecrets.map((x) => x.where), [
+        '\$CI_TOKEN in pub_relay.env',
+      ]);
     });
   });
 

@@ -438,6 +438,7 @@ ConfigSession? _openConfigSession(
       ),
       isNew: !exists,
       environment: env,
+      processEnvironment: context.baseEnvironment,
       home: pubRelayHome(environment: env),
       defaultCacheDirectory: _lookupConfigFile(path, env).defaultCacheDirectory,
       describe: (config) {
@@ -446,7 +447,8 @@ ConfigSession? _openConfigSession(
           config,
           summary,
           source: path,
-          envFile: context.envFile,
+          // Read again: earlier saves in this run may have added to it.
+          envFile: _loadHomeEnvFile(context.baseEnvironment, StringBuffer()),
         );
         return const LineSplitter().convert('$summary');
       },

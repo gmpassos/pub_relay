@@ -46,8 +46,14 @@ class ConfigSession {
   /// and has not been saved yet.
   bool isNew;
 
-  /// The environment tokens are checked against.
+  /// The environment tokens are checked against: the process environment
+  /// over the variables of `pub_relay.env`.
   final Map<String, String> environment;
+
+  /// The process environment alone. A variable set there wins over
+  /// `pub_relay.env`, so a token generated into the file under that name
+  /// would never be used.
+  final Map<String, String> processEnvironment;
 
   /// The pub_relay home (where `pub_relay.env` lives), or `null`.
   final String? home;
@@ -67,6 +73,7 @@ class ConfigSession {
     required this.document,
     required this.isNew,
     required this.environment,
+    this.processEnvironment = const {},
     required this.home,
     this.defaultCacheDirectory,
     this.describe,
@@ -173,12 +180,22 @@ class ConfigSession {
         );
       }
     }
+    // Each secret leaves the pending list once it is written: if a later
+    // write fails, a retry neither refuses its own new token file nor writes
+    // it twice. The list is cleared only once the configuration is saved.
     for (final s in pending) {
-      if (s.file != null) await writeSecretFile(s.file!, s.value);
+      if (s.file == null) continue;
+      await writeSecretFile(s.file!, s.value);
+      pendingSecrets.remove(s);
     }
-    if (env.isNotEmpty) await updateEnvFile(envPath!, env);
-    pendingSecrets.clear();
+    if (env.isNotEmpty) {
+      await updateEnvFile(envPath!, env);
+      pendingSecrets.removeWhere(
+        (s) => s.envVar != null && env[s.envVar] == s.value,
+      );
+    }
     final backup = saveConfigFile(path, document.text);
+    pendingSecrets.clear();
     document = ConfigDocument(document.text);
     isNew = false;
     return backup;
