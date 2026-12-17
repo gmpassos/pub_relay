@@ -447,6 +447,21 @@ upstreams:
       expect(busyErr, contains('Cannot listen on 127.0.0.1:${busy.port}'));
       expect(busyErr, contains('choose another port with --port'));
 
+      // An address that is not this machine's (TEST-NET-1, RFC 5737).
+      final (foreignCode, _, foreignErr) = await run([
+        '-c',
+        config.path,
+        '--host',
+        '192.0.2.1',
+        '--port',
+        '0',
+        '--cache-dir',
+        cacheDir,
+      ]);
+      expect(foreignCode, ExitCodes.unavailable);
+      expect(foreignErr, contains('Cannot listen on 192.0.2.1:0'));
+      expect(foreignErr, contains('is an address of this machine'));
+
       // The cache now records "main" as this upstream; point it elsewhere.
       final moved = writeConfig('''
 upstreams:
