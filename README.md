@@ -733,12 +733,14 @@ packages with their package list), routes, git sources and security.
   token comes from an environment variable, a file, or (hosted upstreams)
   `onepub login` / `dart pub token add`. Pick the source with `Space` or
   `←→`.
-- **Suggested names.** Leave "Var / file" blank to use the name its help line
-  suggests: `PUB_RELAY_TOKEN_<NAME>` or `tokens/<name>.token` for a client
-  token, `PUB_RELAY_UPSTREAM_<ID>_TOKEN` or `tokens/upstream-<id>.token` for
-  an upstream, and `PUB_RELAY_GIT_<ID>_TOKEN` or `tokens/git-<id>.token` for
-  a git source. Token files go in the pub_relay home, or beside the config
-  when there is none.
+- **Suggested names.** The empty "Var / file" field shows a suggestion that
+  follows the name (or id) and the source you pick. Press `→` to fill it in,
+  or leave the field blank to use it: `PUB_RELAY_TOKEN_<NAME>` or
+  `tokens/<name>.token` for a client token, `PUB_RELAY_UPSTREAM_<ID>_TOKEN`
+  or `tokens/upstream-<id>.token` for an upstream, and
+  `PUB_RELAY_GIT_<ID>_TOKEN` or `tokens/git-<id>.token` for a git source.
+  Token files go in the pub_relay home, or beside the config when there is
+  none.
 - **Client tokens can be generated.** A new client token starts on
   `generate → env var`. 64 random hex digits go either into `pub_relay.env`
   or into a private token file. The token is never shown, and it is written
@@ -756,8 +758,8 @@ packages with their package list), routes, git sources and security.
 
 Keys: `↑↓` move, `Enter` opens or edits, `a` adds, `x` removes, `p` lists a
 git view's packages, `Esc` goes back, `q` quits. In a form, `Tab`/`↑↓` move
-between fields, `Space` or `←→` change a choice, `End` jumps to Submit and
-`Esc` cancels.
+between fields, `Space` or `←→` change a choice, `→` in an empty field fills
+in its suggestion, `End` jumps to Submit and `Esc` cancels.
 
 ## Dashboard
 

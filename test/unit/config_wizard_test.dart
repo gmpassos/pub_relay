@@ -257,8 +257,12 @@ void main() {
     expect(w.screen, contains('generate → env var'));
     await w.press([Keys.right]);
     await w.submitFromTop();
+    // Stored relative to the config, which sits in the home here.
+    expect(
+      s.document.get(['auth', 'tokens', 0, 'token_file']),
+      p.join('tokens', 'alice.token'),
+    );
     final file = p.join(dir.path, 'tokens', 'alice.token');
-    expect(s.document.get(['auth', 'tokens', 0, 'token_file']), file);
     expect(File(file).existsSync(), isFalse); // written on save
     await w.escape();
     await w.press(['s', Keys.enter, 'y']);
@@ -274,28 +278,35 @@ void main() {
     final w = await Wizard.start(s);
     await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
     expect(w.screen, contains('Space/←→ choose'));
-    await w.press(['build bot', Keys.down]);
+    // Nothing to suggest until the token has a name.
+    await w.press([Keys.down, Keys.down]);
+    expect(w.screen, isNot(contains('PUB_RELAY_TOKEN_')));
+    await w.press([Keys.home, 'build bot', Keys.down]);
     expect(w.screen, contains('Space/←→ picks the source'));
+    // The suggestion shows in the empty field, after the caret.
     await w.press([Keys.down]);
-    expect(w.screen, contains('Blank: PUB_RELAY_TOKEN_<NAME>'));
+    expect(w.screen, contains('▏PUB_RELAY_TOKEN_BUILD_BOT'));
+    // It follows the source.
+    await w.press([Keys.up, Keys.right, Keys.down]); // generate → file
+    expect(w.screen, contains('▏${p.join('tokens', 'build_bot.token')}'));
 
-    // A blank env var takes the suggested name.
-    await w.press([Keys.up, Keys.left, Keys.left]); // env var
+    // Left blank, the suggested env var is used.
+    await w.press([Keys.up, Keys.left, Keys.left, Keys.left]); // env var
     await w.submitFromTop();
     expect(
       s.document.get(['auth', 'tokens', 0, 'token_env']),
       'PUB_RELAY_TOKEN_BUILD_BOT',
     );
 
-    // Editing it suggests its own names; a blank file takes the path.
+    // Editing: clear the field, pick file, and → fills in the suggestion.
     await w.press([Keys.enter, Keys.down, Keys.down]);
-    expect(w.screen, contains('Blank: PUB_RELAY_TOKEN_BUILD_BOT'));
     await w.press([for (var i = 0; i < 25; i++) Keys.backspace]);
-    await w.press([Keys.up, Keys.right]); // env var → file
+    await w.press([Keys.up, Keys.right, Keys.down, Keys.right]); // file, →
+    expect(w.screen, contains('${p.join('tokens', 'build_bot.token')}▏'));
     await w.submitFromTop();
     expect(
       s.document.get(['auth', 'tokens', 0, 'token_file']),
-      p.join(dir.path, 'tokens', 'build_bot.token'),
+      p.join('tokens', 'build_bot.token'),
     );
     expect(s.document.get(['auth', 'tokens', 0, 'token_env']), isNull);
     await w.press([#esc, 'q', 'y']);
@@ -315,7 +326,7 @@ void main() {
     expect(w.screen, contains('Space/←→ picks the source'));
     await w.press([Keys.right]); // env var
     await w.down(1);
-    expect(w.screen, contains('Blank: PUB_RELAY_UPSTREAM_<ID>_TOKEN'));
+    expect(w.screen, contains('▏PUB_RELAY_UPSTREAM_ONEPUB_TOKEN'));
     await w.submitFromTop();
     await w.press(['n']); // no route
     expect(

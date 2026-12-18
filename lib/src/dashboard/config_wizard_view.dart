@@ -600,57 +600,69 @@ class ConfigWizardView {
     'Esc cancels',
   ].join(' · ');
 
-  /// The suggested places of the token of [group]'s item named [owner],
-  /// used when its "Var / file" field is left blank: an env var name and a
-  /// token file path in the pub_relay home (else beside the config file).
+  /// The key of the field naming an item of [group]: a client token's
+  /// `name`, else the upstream's or git source's `id`.
+  static String _ownerKey(FieldGroup group) =>
+      identical(group, ConfigFields.clientToken) ? 'name' : 'id';
+
+  /// The suggested places of the token of [group]'s item named [owner]: an
+  /// env var name and a token file in the pub_relay home (else beside the
+  /// config file). Offered in the "Var / file" field, and used when that
+  /// field is left blank.
   ///
   /// Client tokens are named after the token's name; upstream and git-source
   /// tokens after their id, with the kind in the name so a client token, an
-  /// upstream and a git source of the same name never share a file.
-  ///
-  /// With a null [owner] (an item not named yet, for the help text) the
-  /// names carry a `<NAME>`/`<name>` (or `<ID>`/`<id>`) placeholder.
-  ({String env, String file}) _secretDefaults(FieldGroup group, String? owner) {
-    final ownerKey = identical(group, ConfigFields.clientToken) ? 'name' : 'id';
-    final named = owner == null || owner.isEmpty ? null : owner;
-    final envSlug = named == null
-        ? '<${ownerKey.toUpperCase()}>'
-        : named.toUpperCase().replaceAll(RegExp('[^A-Z0-9_]'), '_');
-    final fileSlug = named == null
-        ? '<$ownerKey>'
-        : named.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-    final home = session.home ?? p.dirname(p.absolute(session.path));
+  /// upstream and a git source of the same name never share a file. The file
+  /// is relative to the config's directory when inside it (the loader reads
+  /// token files relative to the config), so the config stays portable.
+  ({String env, String file}) _secretDefaults(FieldGroup group, String owner) {
+    final named = owner.isEmpty ? 'client' : owner;
+    final envSlug = named.toUpperCase().replaceAll(RegExp('[^A-Z0-9_]'), '_');
+    final fileSlug = named.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final configDir = p.dirname(p.absolute(session.path));
+    final home = session.home ?? configDir;
+    String inHome(String name) {
+      final file = p.join(home, 'tokens', name);
+      return p.isWithin(configDir, file)
+          ? p.relative(file, from: configDir)
+          : file;
+    }
+
     if (identical(group, ConfigFields.clientToken)) {
-      return (
-        env: 'PUB_RELAY_TOKEN_$envSlug',
-        file: p.join(home, 'tokens', '$fileSlug.token'),
-      );
+      return (env: 'PUB_RELAY_TOKEN_$envSlug', file: inHome('$fileSlug.token'));
     }
     final kind = identical(group, ConfigFields.gitSource) ? 'git' : 'upstream';
     return (
       env: 'PUB_RELAY_${kind.toUpperCase()}_${envSlug}_TOKEN',
-      file: p.join(home, 'tokens', '$kind-$fileSlug.token'),
+      file: inHome('$kind-$fileSlug.token'),
     );
   }
 
-  /// The widest a form with a token field gets (the omnytui default is 74):
-  /// room for the suggested token file path on the one help row. A narrower
-  /// terminal still shrinks the form to fit.
-  static const _secretFormWidth = 100;
-
-  /// The help of a "Var / file" field: what a blank field picks, for the
-  /// item's current name or id, else a placeholder. The user's home is
-  /// shown as `~` so the path fits the help row.
-  String _secretValueHelp(FieldGroup group, List<Object>? base) {
-    final ownerKey = identical(group, ConfigFields.clientToken) ? 'name' : 'id';
-    final owner = base == null ? null : _doc.get([...base, ownerKey]);
-    final d = _secretDefaults(group, owner?.toString());
-    var file = d.file;
-    final userHome = session.processEnvironment['HOME'];
-    if (userHome != null && userHome.isNotEmpty && p.isWithin(userHome, file)) {
-      file = '~/${p.relative(file, from: userHome)}';
+  /// The value a "Var / file" field of [group] suggests, read live from the
+  /// form's [fields] on every render: the env var or the file of
+  /// [_secretDefaults] for the source chosen in the field keyed [fromKey]
+  /// and the name or id typed so far. None until a name or id is typed, or
+  /// for a source that reads no variable or file.
+  String? _secretSuggestion(
+    FieldGroup group,
+    List<FormField> fields,
+    String fromKey,
+  ) {
+    String? valueOf(String key) {
+      for (final f in fields) {
+        if (f.key == key) return f.value;
+      }
+      return null;
     }
-    return 'Blank: ${d.env} or $file';
+
+    final owner = valueOf(_ownerKey(group))?.trim() ?? '';
+    if (owner.isEmpty) return null;
+    final defaults = _secretDefaults(group, owner);
+    return switch (valueOf(fromKey)) {
+      'env var' || 'generate → env var' => defaults.env,
+      'file' || 'generate → file' => defaults.file,
+      _ => null,
+    };
   }
 
   /// The [_secretDefaults] of the item at [target] once [values] (a parsed
@@ -661,9 +673,9 @@ class ConfigWizardView {
     List<Object> target,
     Map<String, Object?> values,
   ) {
-    final ownerKey = identical(group, ConfigFields.clientToken) ? 'name' : 'id';
+    final ownerKey = _ownerKey(group);
     final owner = values[ownerKey] ?? _doc.get([...target, ownerKey]);
-    return _secretDefaults(group, owner?.toString());
+    return _secretDefaults(group, owner?.toString() ?? '');
   }
 
   /// Secret sources offered for [f]; [generate] adds "generate" (client
@@ -736,8 +748,13 @@ class ConfigWizardView {
               FormField.text(
                 'Var / file',
                 value: preset['${f.key}#value'] ?? value,
-                help: _secretValueHelp(group, base),
+                help:
+                    'Env var name or token file path. → fills in the '
+                    'suggestion; left blank, it is used.',
                 key: '${f.key}#value',
+                // `out` is the list being built: read live as the user
+                // types the name and picks the source.
+                suggest: () => _secretSuggestion(group, out, '${f.key}#from'),
               ),
             );
         default:
@@ -1036,7 +1053,6 @@ class ConfigWizardView {
       title: index == null ? 'New ${title.toLowerCase()}' : title,
       hint: _formHint(fields),
       labelWidth: 17,
-      maxWidth: _secretFormWidth,
       fields: fields,
       onSubmit: (fields) async {
         final parsed = _parseForm(group, fields, base: base);
@@ -1161,7 +1177,6 @@ class ConfigWizardView {
       title: index == null ? 'New client token' : 'Client token',
       hint: _formHint(fields),
       labelWidth: 17,
-      maxWidth: _secretFormWidth,
       // Esc ends the guided walk, as in every section form.
       onCancel: () => _guided = false,
       fields: fields,
