@@ -149,6 +149,181 @@ upstreams:
       expect(doc.text, before);
     });
 
+    group('new list items', () {
+      /// What the wizard does for a new upstream: an empty item, then each
+      /// key.
+      void addUpstream(ConfigDocument doc) {
+        final i = doc.listAt(const ['upstreams']).length;
+        doc
+          ..append(const ['upstreams'], <String, Object?>{})
+          ..set(['upstreams', i, 'id'], 'onepub')
+          ..set(['upstreams', i, 'url'], 'https://onepub.dev/api/your-org-id/')
+          ..set(['upstreams', i, 'auth', 'mode'], 'token')
+          ..set(['upstreams', i, 'auth', 'token_file'], 'tokens/onepub.token');
+      }
+
+      const onepubBlock = '''
+  - id: onepub
+    url: https://onepub.dev/api/your-org-id/
+    auth:
+      mode: token
+      token_file: tokens/onepub.token''';
+
+      test('are written as a block, not as a flow map', () {
+        final doc = ConfigDocument(
+          'upstreams:\n  - id: pub-dev\n    url: https://pub.dev\n',
+        );
+        addUpstream(doc);
+        expect(doc.text, isNot(contains('{')));
+        expect(
+          doc.text,
+          'upstreams:\n  - id: pub-dev\n    url: https://pub.dev\n'
+          '$onepubBlock\n',
+        );
+        expect(doc.get(['upstreams', 1, 'auth', 'mode']), 'token');
+      });
+
+      test('go after the last item and its own comments, before the next '
+          'section\'s', () {
+        const before = '''
+# My relay.
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+
+  - id: a
+    url: https://a.example/
+    # auth:
+    #   mode: token
+
+# Routes: one per upstream.
+routes:
+  - prefix: /
+    upstream: pub-dev
+''';
+        final doc = ConfigDocument(before);
+        addUpstream(doc);
+        expect(doc.text, '''
+# My relay.
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+
+  - id: a
+    url: https://a.example/
+    # auth:
+    #   mode: token
+$onepubBlock
+
+# Routes: one per upstream.
+routes:
+  - prefix: /
+    upstream: pub-dev
+''');
+      });
+
+      test('a key into an empty flow map makes it a block', () {
+        final doc = ConfigDocument('upstreams:\n  - id: a\n    auth: {}\n');
+        doc.set(['upstreams', 0, 'auth', 'mode'], 'token');
+        expect(
+          doc.text,
+          'upstreams:\n  - id: a\n    auth:\n      mode: token\n',
+        );
+      });
+
+      test('a flow map the user wrote stays flow', () {
+        final doc = ConfigDocument(
+          'upstreams:\n  - id: a\n    auth: {mode: token}\n',
+        );
+        doc.set(['upstreams', 0, 'auth', 'token_env'], 'A');
+        expect(doc.text, contains('auth: {mode: token, token_env: A}'));
+      });
+
+      test('a scalar appended to a block list', () {
+        final doc = ConfigDocument('names:\n  - a\n# after\nx: 1\n');
+        doc.append(const ['names'], 'b');
+        expect(doc.text, 'names:\n  - a\n  - b\n# after\nx: 1\n');
+      });
+    });
+
+    group('a Windows (CRLF) file keeps its line endings', () {
+      /// Whether every `\n` in [text] ends a `\r\n`.
+      bool onlyCrlf(String text) =>
+          RegExp(r'(?<!\r)\n').allMatches(text).isEmpty;
+
+      test('through the wizard\'s new item', () {
+        final doc = ConfigDocument(
+          'upstreams:\r\n  - id: a\r\n    url: b\r\n    # c\r\nroutes: []\r\n',
+        );
+        doc
+          ..append(const ['upstreams'], <String, Object?>{})
+          ..set(['upstreams', 1, 'id'], 'x')
+          ..set(['upstreams', 1, 'auth', 'mode'], 'token');
+        expect(onlyCrlf(doc.text), isTrue, reason: doc.text);
+        expect(
+          doc.text,
+          'upstreams:\r\n  - id: a\r\n    url: b\r\n    # c\r\n'
+          '  - id: x\r\n    auth:\r\n      mode: token\r\nroutes: []\r\n',
+        );
+      });
+
+      test('through the rewrite after a refusal', () {
+        final doc = ConfigDocument(
+          'a:\r\n  b: 1\r\n  c: 2\r\n# end\r\nz: 1\r\n',
+        )..debugRefusedEdits = 1;
+        doc.set(['a', 'd'], {'e': 'x'});
+        expect(onlyCrlf(doc.text), isTrue, reason: doc.text);
+        expect(doc.get(['a', 'd', 'e']), 'x');
+        expect(doc.text, contains('# end\r\nz: 1\r\n'));
+      });
+    });
+
+    test('a map with non-string keys can be written', () {
+      final doc = ConfigDocument('a: 1\n')..set(['b'], {1: 'x'});
+      expect(doc.get(['b']), {'1': 'x'});
+    });
+
+    group('every edit is read back', () {
+      const text = '''
+upstreams:
+  - id: pub-dev
+    url: https://pub.dev
+  - id: a
+    url: https://a.example/
+# end
+''';
+
+      test('a misplaced set is redone, nothing stray left', () {
+        final doc = ConfigDocument(text)..debugMisplacedEdits = 1;
+        doc.set(['upstreams', 1, 'auth', 'mode'], 'token');
+        expect(doc.get(['misplaced']), isNull);
+        expect(doc.get(['upstreams', 1, 'auth']), {'mode': 'token'});
+        expect(doc.get(['upstreams', 0, 'auth']), isNull);
+        expect(doc.text, contains('# end'));
+      });
+
+      test('a misplaced remove or append is redone', () {
+        final doc = ConfigDocument(text)..debugMisplacedEdits = 1;
+        doc.remove(['upstreams', 1, 'url']);
+        expect(doc.get(['misplaced']), isNull);
+        expect(doc.get(['upstreams', 1]), {'id': 'a'});
+
+        // A flow list goes through yaml_edit too.
+        final flow = ConfigDocument('names: [a]\n')..debugMisplacedEdits = 1;
+        flow.append(const ['names'], 'b');
+        expect(flow.get(['misplaced']), isNull);
+        expect(flow.get(['names']), ['a', 'b']);
+      });
+
+      test('the rewrite after a refusal is a block', () {
+        final doc = ConfigDocument(text)..debugRefusedEdits = 1;
+        doc.set(['upstreams', 1, 'auth'], {'mode': 'token', 'token_env': 'A'});
+        expect(doc.text, isNot(contains('{')));
+        expect(doc.get(['upstreams', 1, 'auth', 'token_env']), 'A');
+        expect(doc.text, contains('# end'));
+      });
+    });
+
     test('set at the root replaces the document', () {
       final doc = ConfigDocument(commented)..set(const [], {'logging': {}});
       expect(doc.get(['server']), isNull);
