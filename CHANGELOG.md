@@ -18,7 +18,8 @@
   installed `pub_relay` could have written a key, such as an upstream's
   `auth`, into another upstream. Each edit is now checked against the
   intended document. A wrong one is undone and redone by rewriting the
-  item.
+  item. Lines the wizard adds to a file with Windows line endings (`\r\n`)
+  use them too.
 
 ## 3.0.1
 

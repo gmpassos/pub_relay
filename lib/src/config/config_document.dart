@@ -184,33 +184,46 @@ class ConfigDocument {
       return false;
     }
     final source = text;
+    final eol = _lineEnding(source);
     final dash = node.span.start.column;
     final lines = _renderBlock(value).split('\n');
     final itemText = [
       '${' ' * dash}- ${lines.first}',
       for (final line in lines.skip(1)) '${' ' * (dash + 2)}$line',
-    ].join('\n');
+    ].join(eol);
     // After the last item's own text, and after comment lines indented
     // inside it (they are the item's, e.g. a commented-out `# auth:`);
     // before a blank line or an outdented comment, which belong to what
-    // follows.
+    // follows. [at] is the end of that text: before its line's terminator.
     var at = _contentEnd(node.nodes.last);
-    final lineEnd = source.indexOf('\n', at);
+    var lineEnd = source.indexOf('\n', at);
     if (lineEnd >= 0) {
       at = lineEnd;
       final innerComment = RegExp('^ {${dash + 2},}#');
-      while (at < source.length) {
-        final next = source.indexOf('\n', at + 1);
-        final line = source.substring(at + 1, next < 0 ? source.length : next);
+      while (lineEnd + 1 < source.length) {
+        final next = source.indexOf('\n', lineEnd + 1);
+        final line = source.substring(
+          lineEnd + 1,
+          next < 0 ? source.length : next,
+        );
         if (!innerComment.hasMatch(line)) break;
         at = next < 0 ? source.length : next;
+        if (next < 0) break;
+        lineEnd = next;
       }
+      // Before a `\r\n` as a whole, never between its two characters.
+      if (at > 0 && at < source.length && source[at - 1] == '\r') at--;
     }
     return _replaceText(
-      '${source.substring(0, at)}\n$itemText${source.substring(at)}',
+      '${source.substring(0, at)}$eol$itemText${source.substring(at)}',
       expected,
     );
   }
+
+  /// The line ending of [source]: `\r\n` when it uses them (a file from
+  /// Windows), so inserted lines match the rest; else `\n`.
+  static String _lineEnding(String source) =>
+      source.contains('\r\n') ? '\r\n' : '\n';
 
   /// Where [node]'s own text ends: the end of its last scalar. A block
   /// collection's span runs on over the blank lines and comments after it,
@@ -263,6 +276,7 @@ class ConfigDocument {
       return false;
     }
     final source = text;
+    final eol = _lineEnding(source);
     final rendered = _renderBlock(value);
     final lines = rendered.split('\n');
     final multiline = lines.length > 1 || rendered.endsWith(':');
@@ -277,13 +291,14 @@ class ConfigDocument {
       replacement = [
         lines.first,
         for (final line in lines.skip(1)) '${' ' * column}$line',
-      ].join('\n');
+      ].join(eol);
     } else {
       if (parent is! YamlMap) return false;
-      final key = parent.nodes.keys.whereType<YamlNode>().firstWhere(
-        (k) => k.value == path.last,
-        orElse: () => throw StateError('no key'),
-      );
+      final key = parent.nodes.keys
+          .whereType<YamlNode>()
+          .where((k) => k.value == path.last)
+          .firstOrNull;
+      if (key == null) return false;
       if (multiline || value is Map || value is List) {
         // A block collection starts on the line after its key.
         final indent = key.span.start.column + 2;
@@ -291,7 +306,7 @@ class ConfigDocument {
         if (colon < 0 || colon >= start) return false;
         start = colon + 1;
         replacement = [
-          for (final line in lines) '\n${' ' * indent}$line',
+          for (final line in lines) '$eol${' ' * indent}$line',
         ].join();
       } else {
         replacement = rendered;
@@ -307,7 +322,10 @@ class ConfigDocument {
   /// whether it did.
   bool _replaceText(String candidate, Object? expected) {
     try {
-      if (!_sameValue(_plain(loadYaml(candidate)), expected)) return false;
+      // Normalised like the parsed side (map keys as strings).
+      if (!_sameValue(_plain(loadYaml(candidate)), _plain(expected))) {
+        return false;
+      }
       _editor = YamlEditor(candidate);
       return true;
     } on Object {
@@ -318,7 +336,7 @@ class ConfigDocument {
   /// Whether the current text reads as [expected].
   bool _reads(Object? expected) {
     try {
-      return _sameValue(_plain(loadYaml(text)), expected);
+      return _sameValue(_plain(loadYaml(text)), _plain(expected));
     } on Object {
       return false;
     }

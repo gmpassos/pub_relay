@@ -246,6 +246,43 @@ routes:
       });
     });
 
+    group('a Windows (CRLF) file keeps its line endings', () {
+      /// Whether every `\n` in [text] ends a `\r\n`.
+      bool onlyCrlf(String text) =>
+          RegExp(r'(?<!\r)\n').allMatches(text).isEmpty;
+
+      test('through the wizard\'s new item', () {
+        final doc = ConfigDocument(
+          'upstreams:\r\n  - id: a\r\n    url: b\r\n    # c\r\nroutes: []\r\n',
+        );
+        doc
+          ..append(const ['upstreams'], <String, Object?>{})
+          ..set(['upstreams', 1, 'id'], 'x')
+          ..set(['upstreams', 1, 'auth', 'mode'], 'token');
+        expect(onlyCrlf(doc.text), isTrue, reason: doc.text);
+        expect(
+          doc.text,
+          'upstreams:\r\n  - id: a\r\n    url: b\r\n    # c\r\n'
+          '  - id: x\r\n    auth:\r\n      mode: token\r\nroutes: []\r\n',
+        );
+      });
+
+      test('through the rewrite after a refusal', () {
+        final doc = ConfigDocument(
+          'a:\r\n  b: 1\r\n  c: 2\r\n# end\r\nz: 1\r\n',
+        )..debugRefusedEdits = 1;
+        doc.set(['a', 'd'], {'e': 'x'});
+        expect(onlyCrlf(doc.text), isTrue, reason: doc.text);
+        expect(doc.get(['a', 'd', 'e']), 'x');
+        expect(doc.text, contains('# end\r\nz: 1\r\n'));
+      });
+    });
+
+    test('a map with non-string keys can be written', () {
+      final doc = ConfigDocument('a: 1\n')..set(['b'], {1: 'x'});
+      expect(doc.get(['b']), {'1': 'x'});
+    });
+
     group('every edit is read back', () {
       const text = '''
 upstreams:
