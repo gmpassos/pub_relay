@@ -74,7 +74,7 @@ upstreams:
     allow_http: true
 ''');
         final (code, out, err) = await run(
-          ['check-config'],
+          ['config', 'check'],
           environment: {'HOME': home.path, 'USERPROFILE': home.path},
         );
         expect(code, ExitCodes.ok, reason: err);
@@ -95,12 +95,13 @@ upstreams:
 ''');
       final env = {pubRelayHomeEnvVar: custom.path};
       final (byFlag, flagOut, _) = await run([
-        'check-config',
+        'config',
+        'check',
         '-c',
         file.path,
       ], environment: env);
       final (byEnv, envOut, _) = await run(
-        ['check-config'],
+        ['config', 'check'],
         environment: {...env, 'PUB_RELAY_CONFIG': file.path},
       );
       expect([byFlag, byEnv], everyElement(ExitCodes.ok));
@@ -118,7 +119,7 @@ upstreams:
     allow_http: true
 ''');
       final (code, out, _) = await run(
-        ['check-config'],
+        ['config', 'check'],
         environment: {'HOME': home.path, pubRelayHomeEnvVar: custom.path},
       );
       expect(code, ExitCodes.ok);
@@ -129,7 +130,7 @@ upstreams:
     test('without a config file the cache still goes to the home', () async {
       final custom = p.join(dir.path, 'empty-home');
       final (code, out, _) = await run(
-        ['check-config'],
+        ['config', 'check'],
         environment: {pubRelayHomeEnvVar: custom},
       );
       expect(code, ExitCodes.ok);
@@ -151,7 +152,7 @@ upstreams:
     allow_http: true
 ''');
       final (code, out, _) = await run(
-        ['check-config', '-c', config.path],
+        ['config', 'check', '-c', config.path],
         environment: {pubRelayHomeEnvVar: custom.path},
       );
       expect(code, ExitCodes.ok);
@@ -160,26 +161,26 @@ upstreams:
     });
   });
 
-  test('check-config accepts a valid file and summarizes it', () async {
+  test('config check accepts a valid file and summarizes it', () async {
     final config = writeConfig('''
 upstreams:
   - id: main
     url: ${upstream.url}
     allow_http: true
 ''');
-    final (code, out, _) = await run(['check-config', '-c', config.path]);
+    final (code, out, _) = await run(['config', 'check', '-c', config.path]);
     expect(code, ExitCodes.ok);
     expect(out, contains('Configuration is valid'));
     expect(out, contains('→ main'));
   });
 
-  test('check-config reports problems with exit code 78', () async {
+  test('config check reports problems with exit code 78', () async {
     final config = writeConfig('''
 upstreams:
   - id: main
     url: http://insecure.example
 ''');
-    final (code, _, err) = await run(['check-config', '-c', config.path]);
+    final (code, _, err) = await run(['config', 'check', '-c', config.path]);
     expect(code, ExitCodes.config);
     expect(err, contains('upstreams[0].url'));
   });
@@ -378,20 +379,21 @@ auth:
   });
 
   group('secure by default', () {
-    test('check-config refuses a reachable relay without a token', () async {
+    test('config check refuses a reachable relay without a token', () async {
       final config = writeConfig('''
 upstreams:
   - id: main
     url: ${upstream.url}
     allow_http: true
 ''');
-      var (code, out, err) = await run(['check-config', '-c', config.path]);
+      var (code, out, err) = await run(['config', 'check', '-c', config.path]);
       expect(code, 0, reason: err);
       expect(out, contains('Listening:   http://127.0.0.1:8080/'));
       expect(out, contains('Client auth: none (local only)'));
 
       (code, _, err) = await run([
-        'check-config',
+        'config',
+        'check',
         '-c',
         config.path,
         '--host',
@@ -412,7 +414,12 @@ upstreams:
 auth:
   required: false
 ''');
-      final (code, out, err) = await run(['check-config', '-c', config.path]);
+      final (code, out, err) = await run([
+        'config',
+        'check',
+        '-c',
+        config.path,
+      ]);
       expect(code, 0, reason: err);
       expect(
         out,
@@ -447,7 +454,7 @@ security:
   allowed_networks: [10.0.0.0/8]
 ''');
         final (code, out, err) = await run(
-          ['check-config', '-c', config.path],
+          ['config', 'check', '-c', config.path],
           environment: {'DEV_TOKEN': 'a-dev-token-0123456789'},
         );
         expect(code, 0, reason: err);
@@ -528,7 +535,7 @@ auth:
   group('error paths', () {
     test('invalid --port, --url, --timeout and --token-env', () async {
       expect(
-        (await run(['check-config', '--port', 'abc'])).$1,
+        (await run(['config', 'check', '--port', 'abc'])).$1,
         ExitCodes.config,
       );
       for (final command in ['stats', 'health', 'setup-client']) {
@@ -700,7 +707,7 @@ upstreams:
       expect('$out', contains('token from env:SECRET_UPSTREAM_TOKEN'));
     });
 
-    test('check-config describes git sources, views and passthrough', () async {
+    test('config check describes git sources, views and passthrough', () async {
       final config = writeConfig('''
 git:
   sources:
@@ -724,7 +731,7 @@ routes:
   - prefix: /private/
     upstream: private
 ''');
-      final (code, out, _) = await run(['check-config', '-c', config.path]);
+      final (code, out, _) = await run(['config', 'check', '-c', config.path]);
       expect(code, ExitCodes.ok);
       expect(
         out,

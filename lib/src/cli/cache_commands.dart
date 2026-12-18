@@ -904,19 +904,9 @@ class _CacheWarmCommand extends _CacheSubcommand {
     final config = opened.config;
     // The relay this configuration describes, unless --url or
     // $PUB_RELAY_URL names another.
-    final Uri? relayUrl;
-    if (a['url'] == null && context.environment[urlEnvVar] == null) {
-      final host = switch (config.server.host) {
-        '0.0.0.0' => '127.0.0.1',
-        '::' => '::1',
-        final other => other,
-      };
-      relayUrl =
-          config.server.publicUrl ??
-          Uri(scheme: 'http', host: host, port: config.server.port, path: '/');
-    } else {
-      relayUrl = _relayUrl(a, context);
-    }
+    final relayUrl = a['url'] == null && context.environment[urlEnvVar] == null
+        ? _configuredRelayUrl(config)
+        : _relayUrl(a, context);
     if (relayUrl == null) return ExitCodes.usage;
     final base = relayUrl;
     final token = a['token'] as String? ?? context.environment[tokenEnvVar];

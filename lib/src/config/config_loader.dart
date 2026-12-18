@@ -14,6 +14,7 @@ import 'package:yaml/yaml.dart';
 import '../util/ip_network.dart';
 import '../util/onepub_login.dart';
 import '../util/pub_tokens.dart';
+import 'config_keys.dart';
 import 'relay_config.dart';
 import 'units.dart';
 
@@ -96,9 +97,13 @@ RelayConfig loadRelayConfig(
 /// configuration file at all.
 ///
 /// With [resolveSecrets] `false`, tokens are not read: every secret is a
-/// placeholder that must not be used. That is for commands that need the
-/// layout of a configuration but no credentials (`pub_relay cache`), so a
-/// token that is missing on this machine does not stop them.
+/// placeholder that must not be used, though its source still names where
+/// the token would come from. That is for commands that need the layout of
+/// a configuration but no credentials (`pub_relay cache`, `config show`,
+/// the wizard), so a token that is missing on this machine does not stop
+/// them. How each token is configured is still checked (exactly one of the
+/// token keys, a known `token_from`, inline tokens allowed and long
+/// enough): those are mistakes in the file, not on the machine.
 RelayConfig parseRelayConfig(
   String yamlText, {
   Uri? sourceUrl,
@@ -160,27 +165,18 @@ class _ConfigParser {
     this.resolveSecrets = true,
   });
 
-  /// The placeholder every secret becomes when [resolveSecrets] is off.
-  /// Long enough for the client-token length check.
-  static const Secret _unresolvedSecret = Secret(
-    'unresolved-secret-placeholder',
-    source: 'not resolved',
-  );
+  /// The placeholder a secret becomes when [resolveSecrets] is off: its
+  /// value is never read, but [source] still says where it would come from
+  /// (`env:NAME`, `file:path`, `onepub login`), for summaries such as
+  /// `config show`. The value is long enough for the client-token length
+  /// check.
+  static Secret _unresolvedSecret(String source) =>
+      Secret('unresolved-secret-placeholder', source: '$source (not read)');
 
   RelayConfig? parse(Object? document, ConfigOverrides overrides) {
     final root = document == null ? <Object?, Object?>{} : _map(document, '');
     if (root == null) return null;
-    _checkKeys(root, '', const {
-      'server',
-      'cache',
-      'logging',
-      'security',
-      'auth',
-      'upstreams',
-      'default_upstream',
-      'routes',
-      'git',
-    });
+    _checkKeys(root, '', ConfigKeys.root);
 
     final securityMap = _optionalMap(root, 'security', '');
     _allowInlineSecrets = _bool(
@@ -248,7 +244,7 @@ class _ConfigParser {
   );
 
   void _parseGitSources(Map<Object?, Object?> git, CachePolicy cacheDefaults) {
-    _checkKeys(git, 'git', const {'sources'});
+    _checkKeys(git, 'git', ConfigKeys.git);
     final node = git['sources'];
     if (node == null) return;
     if (node is! List) {
@@ -259,19 +255,7 @@ class _ConfigParser {
       final path = 'git.sources[$i]';
       final map = _map(node[i], path);
       if (map == null) continue;
-      _checkKeys(map, path, const {
-        'id',
-        'url',
-        'allow_http',
-        'repositories',
-        'auth',
-        'branch_ttl',
-        'tag_ttl',
-        'tag_policy',
-        'stale_if_error',
-        'max_concurrent_fetches',
-        'command_timeout',
-      });
+      _checkKeys(map, path, ConfigKeys.gitSource);
       final id = _string(map, 'id', path);
       if (id == null) {
         problems.add('$path.id: is required');
@@ -405,7 +389,7 @@ class _ConfigParser {
     String path,
     CachePolicy cacheDefaults,
   ) {
-    _checkKeys(map, path, const {'id', 'git'});
+    _checkKeys(map, path, ConfigKeys.gitView);
     final id = _string(map, 'id', path);
     if (id == null) {
       problems.add('$path.id: is required');
@@ -416,16 +400,7 @@ class _ConfigParser {
     }
     final gitPath = '$path.git';
     final git = _optionalMap(map, 'git', path);
-    _checkKeys(git, gitPath, const {
-      'source',
-      'tag_pattern',
-      'packages',
-      'convention',
-      'snapshot_branches',
-      'snapshot_retention',
-      'metadata_ttl',
-      'max_archive_size',
-    });
+    _checkKeys(git, gitPath, ConfigKeys.gitViewGit);
     final sourceId = _string(git, 'source', gitPath);
     GitSourceConfig? source;
     if (sourceId == null) {
@@ -500,12 +475,7 @@ class _ConfigParser {
           }
           final m = _map(value, p);
           if (m == null) continue;
-          _checkKeys(m, p, const {
-            'repository',
-            'path',
-            'tag_pattern',
-            'snapshot_branches',
-          });
+          _checkKeys(m, p, ConfigKeys.gitPackage);
           final repository = _string(m, 'repository', p);
           if (repository == null) {
             problems.add('$p.repository: is required');
@@ -535,7 +505,7 @@ class _ConfigParser {
         : _map(git['convention'], '$gitPath.convention');
     if (conventionMap != null) {
       final p = '$gitPath.convention';
-      _checkKeys(conventionMap, p, const {'repository', 'names'});
+      _checkKeys(conventionMap, p, ConfigKeys.gitConvention);
       final template = _string(conventionMap, 'repository', p);
       final namesNode = conventionMap['names'];
       if (template == null || !template.contains('{{package}}')) {
@@ -596,14 +566,7 @@ class _ConfigParser {
 
   ServerConfig _parseServer(Map<Object?, Object?> map, ConfigOverrides o) {
     const path = 'server';
-    _checkKeys(map, path, const {
-      'host',
-      'port',
-      'public_url',
-      'trust_proxy_headers',
-      'max_request_body',
-      'max_url_length',
-    });
+    _checkKeys(map, path, ConfigKeys.server);
     final host = o.host ?? _string(map, 'host', path) ?? '127.0.0.1';
     if (!_isListenHost(host)) {
       problems.add(
@@ -638,7 +601,7 @@ class _ConfigParser {
 
   CacheConfig _parseCache(Map<Object?, Object?> map, ConfigOverrides o) {
     const path = 'cache';
-    _checkKeys(map, path, {'directory', ..._cachePolicyKeys});
+    _checkKeys(map, path, ConfigKeys.cache);
     final configured = _string(map, 'directory', path);
     final directory =
         o.cacheDirectory ??
@@ -650,15 +613,6 @@ class _ConfigParser {
       defaults: _parseCachePolicy(map, path, const CachePolicy()),
     );
   }
-
-  static const Set<String> _cachePolicyKeys = {
-    'metadata_ttl',
-    'negative_ttl',
-    'stale_if_error',
-    'verify_on_read',
-    'max_archive_size',
-    'max_metadata_size',
-  };
 
   CachePolicy _parseCachePolicy(
     Map<Object?, Object?> map,
@@ -684,7 +638,7 @@ class _ConfigParser {
   );
 
   Level _parseLogging(Map<Object?, Object?> map, ConfigOverrides o) {
-    _checkKeys(map, 'logging', const {'level'});
+    _checkKeys(map, 'logging', ConfigKeys.logging);
     final name = o.logLevel ?? _string(map, 'level', 'logging') ?? 'info';
     final level = parseLogLevel(name);
     if (level == null) {
@@ -747,17 +701,7 @@ class _ConfigParser {
     String path,
     CachePolicy cacheDefaults,
   ) {
-    _checkKeys(map, path, const {
-      'id',
-      'url',
-      'allowed_hosts',
-      'allow_http',
-      'auth',
-      'cache',
-      'timeouts',
-      'retry',
-      'max_connections',
-    });
+    _checkKeys(map, path, ConfigKeys.upstream);
     final id = _string(map, 'id', path);
     if (id == null) {
       problems.add('$path.id: is required');
@@ -826,16 +770,12 @@ class _ConfigParser {
 
     final auth = _parseUpstreamAuth(authMap, path, baseUrl);
     final cacheMap = _optionalMap(map, 'cache', path);
-    _checkKeys(cacheMap, '$path.cache', _cachePolicyKeys);
+    _checkKeys(cacheMap, '$path.cache', ConfigKeys.cachePolicy);
     final cache = _parseCachePolicy(cacheMap, '$path.cache', cacheDefaults);
 
     final timeoutsMap = _optionalMap(map, 'timeouts', path);
     const t = UpstreamTimeouts();
-    _checkKeys(timeoutsMap, '$path.timeouts', const {
-      'connect',
-      'response',
-      'idle',
-    });
+    _checkKeys(timeoutsMap, '$path.timeouts', ConfigKeys.timeouts);
     final timeouts = UpstreamTimeouts(
       connect: _duration(timeoutsMap, 'connect', '$path.timeouts', t.connect),
       response: _duration(
@@ -849,11 +789,7 @@ class _ConfigParser {
 
     final retryMap = _optionalMap(map, 'retry', path);
     const r = RetryPolicy();
-    _checkKeys(retryMap, '$path.retry', const {
-      'max_attempts',
-      'initial_delay',
-      'max_delay',
-    });
+    _checkKeys(retryMap, '$path.retry', ConfigKeys.retry);
     final retry = RetryPolicy(
       maxAttempts: _int(
         retryMap,
@@ -899,14 +835,7 @@ class _ConfigParser {
     Uri? baseUrl,
   ) {
     final path = '$parent.auth';
-    _checkKeys(map, path, const {
-      'mode',
-      'token',
-      'token_env',
-      'token_file',
-      'token_from',
-      'auth_cache_ttl',
-    });
+    _checkKeys(map, path, ConfigKeys.upstreamAuth);
     final hasToken =
         _secretKeys.any(map.containsKey) || map.containsKey('token_from');
     final modeName =
@@ -992,7 +921,7 @@ class _ConfigParser {
       final path = 'routes[$i]';
       final map = _map(node[i], path);
       if (map == null) continue;
-      _checkKeys(map, path, const {'prefix', 'upstream', 'upstreams'});
+      _checkKeys(map, path, ConfigKeys.route);
       var prefix = _string(map, 'prefix', path);
       if (prefix == null) problems.add('$path.prefix: is required');
       final targets = _routeTargets(map, path, ids);
@@ -1068,12 +997,8 @@ class _ConfigParser {
     Map<String, UpstreamConfig> upstreams,
     ServerConfig server,
   ) {
-    _checkKeys(security, 'security', const {
-      'allowed_networks',
-      'allow_inline_secrets',
-      'stats_require_admin',
-    });
-    _checkKeys(auth, 'auth', const {'required', 'tokens'});
+    _checkKeys(security, 'security', ConfigKeys.security);
+    _checkKeys(auth, 'auth', ConfigKeys.auth);
     final networks = <IpNetwork>[];
     final networksNode = security['allowed_networks'];
     if (networksNode != null) {
@@ -1104,7 +1029,7 @@ class _ConfigParser {
           final path = 'auth.tokens[$i]';
           final map = _map(tokensNode[i], path);
           if (map == null) continue;
-          _checkKeys(map, path, {'name', 'upstreams', 'admin', ..._secretKeys});
+          _checkKeys(map, path, ConfigKeys.clientToken);
           final name = _string(map, 'name', path) ?? 'token-$i';
           if (!names.add(name)) {
             problems.add('$path.name: duplicate token name "$name"');
@@ -1231,8 +1156,10 @@ class _ConfigParser {
   /// Reads exactly one of `token_env`, `token_file` or (when allowed)
   /// `token` from [map]. Values are trimmed, so a file with a trailing
   /// newline works.
+  ///
+  /// With [resolveSecrets] off, the keys are still checked (exactly one, not
+  /// empty, inline only when allowed), but nothing is read.
   Secret? _secret(Map<Object?, Object?> map, String path) {
-    if (!resolveSecrets) return _unresolvedSecret;
     final present = _secretKeys.where(map.containsKey).toList();
     if (present.length != 1) {
       problems.add(
@@ -1246,6 +1173,7 @@ class _ConfigParser {
       case 'token_env':
         final name = _nonEmptyString(map, 'token_env', path);
         if (name == null) return null;
+        if (!resolveSecrets) return _unresolvedSecret('env:$name');
         final value = environment[name]?.trim();
         if (value == null || value.isEmpty) {
           problems.add(
@@ -1258,6 +1186,7 @@ class _ConfigParser {
         final file = _nonEmptyString(map, 'token_file', path);
         if (file == null) return null;
         final resolved = _resolvePath(file);
+        if (!resolveSecrets) return _unresolvedSecret('file:$resolved');
         try {
           final value = File(resolved).readAsStringSync().trim();
           if (value.isEmpty) {
@@ -1281,7 +1210,9 @@ class _ConfigParser {
           return null;
         }
         final value = _nonEmptyString(map, 'token', path);
-        return value == null ? null : Secret(value, source: 'inline');
+        if (value == null) return null;
+        // An inline token is in the file already: nothing to resolve.
+        return Secret(value, source: 'inline');
     }
   }
 
@@ -1296,7 +1227,6 @@ class _ConfigParser {
   /// The token is read when the configuration is loaded, so a relay picks up
   /// a new login when it restarts.
   Secret? _storedToken(Map<Object?, Object?> map, String path, Uri? url) {
-    if (!resolveSecrets) return _unresolvedSecret;
     final others = _secretKeys.where(map.containsKey).toList();
     if (others.isNotEmpty) {
       problems.add('$path: use only one of token_from, ${others.join(', ')}');
@@ -1311,9 +1241,12 @@ class _ConfigParser {
       );
       return null;
     }
+    final onepub = from == _tokenFromOnePub;
+    if (!resolveSecrets) {
+      return _unresolvedSecret(onepub ? 'onepub login' : 'dart pub token');
+    }
     // An invalid url is reported where it is parsed.
     if (url == null) return null;
-    final onepub = from == _tokenFromOnePub;
     try {
       final token = readPubToken(
         url,

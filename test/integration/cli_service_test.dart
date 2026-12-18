@@ -638,7 +638,8 @@ auth:
         '# secrets\nexport ONEPUB_TOKEN="from-file"\nbroken line\n',
       );
       final (code, out, err) = await run([
-        'check-config',
+        'config',
+        'check',
         '--config',
         config.path,
       ]);
@@ -657,7 +658,7 @@ auth:
       File(envFile()).writeAsStringSync('ONEPUB_TOKEN=\n');
       // Empty in the file (invalid), set in the environment: valid.
       final (code, _, err) = await run(
-        ['check-config', '--config', config.path],
+        ['config', 'check', '--config', config.path],
         environment: {'ONEPUB_TOKEN': 'real'},
       );
       expect(code, 0, reason: err);
@@ -668,7 +669,7 @@ auth:
       File(
         envFile(),
       ).writeAsStringSync('PUB_RELAY_HOME=${p.join(dir.path, 'elsewhere')}\n');
-      final (code, out, _) = await run(['check-config']);
+      final (code, out, _) = await run(['config', 'check']);
       expect(code, 0);
       expect(out, contains('Cache:       ${p.join(home, 'cache')}'));
     });
@@ -812,7 +813,7 @@ auth:
       File(envFile()).writeAsStringSync('A=1\n');
       await Process.run('chmod', ['000', envFile()]);
       addTearDown(() => Process.run('chmod', ['600', envFile()]));
-      final (code, _, err) = await run(['check-config']);
+      final (code, _, err) = await run(['config', 'check']);
       expect(code, 0);
       expect(err, contains('warning: cannot read'));
     }, testOn: '!windows');

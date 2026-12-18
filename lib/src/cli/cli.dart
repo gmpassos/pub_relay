@@ -12,14 +12,23 @@ import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:dart_service_manager/dart_service_manager.dart' as svc;
 import 'package:logging/logging.dart';
+import 'package:omnytui/omnytui.dart' show TerminalDriver;
+import 'package:omnytui/omnytui_io.dart' show Terminal;
 import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
 import '../cache/cache_admin.dart';
 import '../cache/cache_lock.dart';
+import '../config/config_document.dart';
+import '../config/config_files.dart';
 import '../config/config_loader.dart';
+import '../config/config_template.dart';
 import '../config/relay_config.dart';
 import '../config/units.dart';
+import '../dashboard/config_session.dart';
+import '../dashboard/config_wizard_view.dart';
+import '../dashboard/dashboard_app.dart';
+import '../dashboard/dashboard_backend.dart';
 import '../pub/pub_paths.dart' show isValidPackageName, isValidVersion;
 import '../server/relay_server.dart';
 import '../update/installation.dart';
@@ -33,6 +42,8 @@ import '../util/user_home.dart';
 import '../version.dart';
 
 part 'cache_commands.dart';
+part 'config_commands.dart';
+part 'dashboard_command.dart';
 part 'service_commands.dart';
 part 'update_command.dart';
 
@@ -107,7 +118,8 @@ bool _stdinHasTerminal() => stdin.hasTerminal;
 /// and [systemServiceDefined] replace the OS service manager, installation
 /// detection, the pub.dev version lookup, the processes `update` runs and
 /// the check for a system service definition, so tests never touch the
-/// real system or network.
+/// real system or network. [terminal] replaces the real terminal of the
+/// full-screen commands (`dashboard`, `config wizard`).
 Future<int> runCli(
   List<String> args, {
   StringSink? out,
@@ -120,6 +132,7 @@ Future<int> runCli(
   LatestVersionLookup? latestVersion,
   UpdateProcesses updateProcesses = const UpdateProcesses(),
   bool Function()? systemServiceDefined,
+  TerminalDriver? terminal,
 }) async {
   final errSink = err ?? stderr;
   final baseEnvironment = environment ?? Platform.environment;
@@ -127,14 +140,7 @@ Future<int> runCli(
   final context = _CliContext(
     out: out ?? stdout,
     err: errSink,
-    environment: {
-      // The home was already chosen to find this file: a PUB_RELAY_HOME in
-      // it would point every later lookup somewhere else, so it is ignored.
-      for (final MapEntry(:key, :value)
-          in envFile?.values.entries ?? const <MapEntry<String, String>>[])
-        if (key != pubRelayHomeEnvVar) key: value,
-      ...baseEnvironment,
-    },
+    environment: _withEnvFile(baseEnvironment, envFile),
     baseEnvironment: baseEnvironment,
     envFile: envFile,
     onServerStarted: onServerStarted,
@@ -144,6 +150,7 @@ Future<int> runCli(
     latestVersion: latestVersion ?? latestHostedVersion,
     updateProcesses: updateProcesses,
     systemServiceDefined: systemServiceDefined ?? _systemServiceDefined,
+    terminal: terminal,
   );
   final runner =
       CommandRunner<int>(
@@ -158,7 +165,8 @@ Future<int> runCli(
           help: 'Print the version and exit.',
         )
         ..addCommand(_ServeCommand(context))
-        ..addCommand(_CheckConfigCommand(context))
+        ..addCommand(_ConfigCommand(context))
+        ..addCommand(_DashboardCommand(context))
         ..addCommand(_StatsCommand(context))
         ..addCommand(_HealthCommand(context))
         ..addCommand(_SetupClientCommand(context))
@@ -194,6 +202,19 @@ Future<int> runCli(
     return ExitCodes.usage;
   }
 }
+
+/// The environment commands see: [base] (the real environment) over the
+/// variables of [envFile]. The home was already chosen to find the file: a
+/// `PUB_RELAY_HOME` in it would point every later lookup somewhere else, so
+/// it is ignored. Used by [runCli], and by the dashboard to re-read the env
+/// file after the wizard wrote to it.
+Map<String, String> _withEnvFile(Map<String, String> base, EnvFile? envFile) =>
+    {
+      for (final MapEntry(:key, :value)
+          in envFile?.values.entries ?? const <MapEntry<String, String>>[])
+        if (key != pubRelayHomeEnvVar) key: value,
+      ...base,
+    };
 
 /// Reads the env file of the pub_relay home that [environment] selects, or
 /// returns `null` when there is none. Malformed lines are reported on [err]
@@ -271,7 +292,11 @@ class _CliContext {
   /// [_systemServiceDefined]).
   final bool Function() systemServiceDefined;
 
+  /// The terminal of the full-screen commands; `null` for the real one.
+  final TerminalDriver? terminal;
+
   _CliContext({
+    this.terminal,
     required this.updateProcesses,
     required this.systemServiceDefined,
     required this.out,
@@ -390,67 +415,167 @@ _LoadedConfig? _loadConfig(
     logLevel: option('log-level'),
   );
   final env = environment ?? context.environment;
-  final home = pubRelayHome(environment: env);
-  final homeCache = home == null ? null : p.join(home, homeCacheDirName);
-
-  /// Loads [file]; the home cache default applies when the file is in the
-  /// home directory, whichever lookup step found it.
-  _LoadedConfig load(File file, String source) {
-    final inHome =
-        home != null && p.equals(p.dirname(file.absolute.path), home);
-    return (
-      config: loadRelayConfig(
-        file,
-        overrides: overrides,
-        environment: env,
-        defaultCacheDirectory: inHome ? homeCache : null,
-        resolveSecrets: resolveSecrets,
-      ),
-      source: source,
-      file: file.absolute.path,
-    );
-  }
-
+  final lookup = _lookupConfigFile(option('config'), env);
   try {
-    final explicit = option('config');
-    if (explicit != null) {
-      return load(File(explicit), p.absolute(explicit));
-    }
-    final fromEnv = env[configEnvVar];
-    if (fromEnv != null && fromEnv.isNotEmpty) {
-      return load(
-        File(fromEnv),
-        '${p.absolute(fromEnv)} (from \$$configEnvVar)',
+    final file = lookup.file;
+    if (file != null) {
+      return (
+        config: loadRelayConfig(
+          file,
+          overrides: overrides,
+          environment: env,
+          defaultCacheDirectory: lookup.defaultCacheDirectory,
+          resolveSecrets: resolveSecrets,
+        ),
+        source: lookup.source,
+        file: file.absolute.path,
       );
-    }
-    final local = File(configFileName);
-    if (local.existsSync()) {
-      return load(local, local.absolute.path);
-    }
-    if (home != null) {
-      final homeConfig = File(p.join(home, configFileName));
-      if (homeConfig.existsSync()) {
-        return load(homeConfig, '${homeConfig.path} (default location)');
-      }
     }
     return (
       config: parseRelayConfig(
         '',
         overrides: overrides,
         environment: env,
-        defaultCacheDirectory: homeCache,
+        defaultCacheDirectory: lookup.defaultCacheDirectory,
         resolveSecrets: resolveSecrets,
       ),
-      source: home == null
-          ? 'none (built-in defaults)'
-          : 'none (built-in defaults; create '
-                '${p.join(home, configFileName)} to configure)',
+      source: lookup.source,
       file: null,
     );
   } on ConfigException catch (e) {
     errSink.writeln(e);
     return null;
   }
+}
+
+/// One step of the configuration lookup, as `config path` prints it: what
+/// the step is, the path it names (`null` when it names none, e.g. an unset
+/// variable), and whether that file exists.
+typedef _LookupStep = ({String label, String? path, bool exists});
+
+/// The result of the configuration lookup: every step, the file chosen
+/// ([file] is `null` for the built-in defaults), and the defaults that go
+/// with it.
+class _ConfigLookup {
+  /// The lookup steps, in order.
+  final List<_LookupStep> steps;
+
+  /// Index into [steps] of the step that chose [file], or `null` for the
+  /// built-in defaults.
+  final int? chosenStep;
+
+  /// The configuration file to load, or `null` for the built-in defaults.
+  final File? file;
+
+  /// Where the configuration came from, for the banner and `config check`.
+  final String source;
+
+  /// The pub_relay home directory, or `null` when none can be determined.
+  final String? home;
+
+  /// The cache directory used when the configuration sets none: `<home>/cache`
+  /// for a file in the home directory and for the built-in defaults, else
+  /// `null` (the loader's default, relative to the file).
+  final String? defaultCacheDirectory;
+
+  _ConfigLookup({
+    required this.steps,
+    required this.chosenStep,
+    required this.file,
+    required this.source,
+    required this.home,
+    required this.defaultCacheDirectory,
+  });
+
+  /// The file `config init`, `edit` and `wizard` write: the chosen file,
+  /// else `<home>/pub_relay.yaml`; `null` with no file and no home.
+  String? get writeTarget =>
+      file?.absolute.path ??
+      (home == null ? null : p.join(home!, configFileName));
+}
+
+/// Finds the configuration file. One definition of the lookup order, used to
+/// load the configuration ([_loadConfig]), to print it (`config path`), and
+/// to choose the file `config init`, `edit` and `wizard` write.
+///
+/// Order: [explicit] (`--config`), `$PUB_RELAY_CONFIG`, `./pub_relay.yaml`,
+/// then `pub_relay.yaml` in the pub_relay home directory ([pubRelayHome]:
+/// `~/.pub_relay`, or `%USERPROFILE%\pub_relay` on Windows). An explicit or
+/// environment path is chosen even when the file is missing (loading it then
+/// reports that); the other two only when they exist. With none, the
+/// built-in defaults (pub.dev only).
+///
+/// For a file that lives in the home directory, however it was found, and
+/// for the built-in defaults, the cache defaults to `<home>/cache`: the same
+/// file always uses the same cache, and a relay started from any directory
+/// (e.g. by a service manager) shares it.
+_ConfigLookup _lookupConfigFile(String? explicit, Map<String, String> env) {
+  final home = pubRelayHome(environment: env);
+  final homeCache = home == null ? null : p.join(home, homeCacheDirName);
+  final fromEnv = env[configEnvVar];
+  final local = File(configFileName);
+  final homeConfig = home == null ? null : File(p.join(home, configFileName));
+  final steps = <_LookupStep>[
+    (
+      label: '--config',
+      path: explicit == null ? null : p.absolute(explicit),
+      exists: explicit != null && File(explicit).existsSync(),
+    ),
+    (
+      label: '\$$configEnvVar',
+      path: fromEnv == null || fromEnv.isEmpty ? null : p.absolute(fromEnv),
+      exists:
+          fromEnv != null && fromEnv.isNotEmpty && File(fromEnv).existsSync(),
+    ),
+    (
+      label: './$configFileName',
+      path: local.absolute.path,
+      exists: local.existsSync(),
+    ),
+    (
+      label: 'default location',
+      path: homeConfig?.path,
+      exists: homeConfig?.existsSync() ?? false,
+    ),
+  ];
+
+  /// The lookup result for [file], chosen by step [index].
+  _ConfigLookup chose(int index, File file, String source) {
+    final inHome =
+        home != null && p.equals(p.dirname(file.absolute.path), home);
+    return _ConfigLookup(
+      steps: steps,
+      chosenStep: index,
+      file: file,
+      source: source,
+      home: home,
+      defaultCacheDirectory: inHome ? homeCache : null,
+    );
+  }
+
+  if (explicit != null) return chose(0, File(explicit), p.absolute(explicit));
+  if (fromEnv != null && fromEnv.isNotEmpty) {
+    return chose(
+      1,
+      File(fromEnv),
+      '${p.absolute(fromEnv)} (from \$$configEnvVar)',
+    );
+  }
+  if (local.existsSync()) return chose(2, local, local.absolute.path);
+  if (homeConfig != null && homeConfig.existsSync()) {
+    return chose(3, homeConfig, '${homeConfig.path} (default location)');
+  }
+  return _ConfigLookup(
+    steps: steps,
+    chosenStep: null,
+    file: null,
+    source: home == null
+        ? 'none (built-in defaults)'
+        : 'none (built-in defaults; create '
+              '${p.join(home, configFileName)} to configure)',
+    home: home,
+    defaultCacheDirectory: homeCache,
+  );
 }
 
 /// The "Client auth" line of [_describeConfig]: whether clients need a
@@ -469,6 +594,19 @@ String _describeClientAuth(RelayConfig config) {
   return security.tokens.isEmpty
       ? '$open$networks'
       : 'optional, $tokens; $open$networks';
+}
+
+/// The URL of the relay [config] describes, for commands that talk to it
+/// (`cache warm`, `dashboard`): its public URL, else its listen address,
+/// with a wildcard address replaced by this machine's loopback.
+Uri _configuredRelayUrl(RelayConfig config) {
+  final host = switch (config.server.host) {
+    '0.0.0.0' => '127.0.0.1',
+    '::' => '::1',
+    final other => other,
+  };
+  return config.server.publicUrl ??
+      Uri(scheme: 'http', host: host, port: config.server.port, path: '/');
 }
 
 /// Where clients reach [server]: its public URL, else its listen address.
@@ -804,36 +942,6 @@ StreamSubscription<LogRecord> _setUpLogging(
     }
     sink.writeln(redactor.redact(buffer.toString()));
   });
-}
-
-class _CheckConfigCommand extends Command<int> {
-  final _CliContext context;
-
-  _CheckConfigCommand(this.context) {
-    _addConfigOptions(argParser);
-  }
-
-  @override
-  String get name => 'check-config';
-
-  @override
-  String get description =>
-      'Validate the configuration (including that token environment '
-      'variables and files are present) and print a summary.';
-
-  @override
-  Future<int> run() async {
-    final loaded = _loadConfig(argResults!, context);
-    if (loaded == null) return ExitCodes.config;
-    context.out.writeln('Configuration is valid.');
-    _describeConfig(
-      loaded.config,
-      context.out,
-      source: loaded.source,
-      envFile: context.envFile,
-    );
-    return ExitCodes.ok;
-  }
 }
 
 /// Options shared by commands that talk to a running relay.

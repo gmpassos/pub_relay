@@ -3,4 +3,4 @@
 ///
 /// Shown in the CLI banner, the health endpoint and the `User-Agent` the relay
 /// sends upstream.
-const String pubRelayVersion = '2.0.0';
+const String pubRelayVersion = '3.0.0';
