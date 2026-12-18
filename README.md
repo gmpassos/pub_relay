@@ -671,7 +671,7 @@ Other commands:
 At startup the relay prints its routes and the `PUB_HOSTED_URL` to use:
 
 ```text
-pub_relay 3.0.0
+pub_relay 3.0.1
   Config:      /home/relay/.pub_relay/pub_relay.yaml (default location)
   Listening:   http://0.0.0.0:8080/
   Public URL:  https://pub-relay.example.com/
@@ -729,12 +729,28 @@ packages with their package list), routes, git sources and security.
   shown.
 - **Defaults.** A blank field, or `(default)`, removes the key, so the
   built-in default applies. Each field's help line names that default.
+- **Suggestions.** An empty field shows a suggested value, dimmed: the
+  built-in default, or one worked out from the rest of the file (pub.dev's
+  URL for a `pub-dev` upstream, `/<id>/` for a new route, a git host's URL
+  and username, `<owner>/<package>` for a git package, this machine's
+  networks…). Press `→` to fill it in; a field left blank stays unset.
 - **Tokens are never written into the file.** An upstream's or git source's
   token comes from an environment variable, a file, or (hosted upstreams)
-  `onepub login` / `dart pub token add`.
-- **Client tokens can be generated.** 64 random hex digits go either into
-  `pub_relay.env` under a variable you name, or into a private token file.
-  The token is never shown, and it is written only when you save.
+  `onepub login` / `dart pub token add`. Pick the source with `Space` or
+  `←→`.
+- **Suggested names.** The empty "Var / file" field shows a suggestion that
+  follows the name (or id) and the source you pick. Press `→` to fill it in
+  (a generated token left blank takes it too): `PUB_RELAY_TOKEN_<NAME>` or
+  `tokens/client-<name>.token` for a client token,
+  `PUB_RELAY_UPSTREAM_<ID>_TOKEN`
+  or `tokens/upstream-<id>.token` for an upstream, and
+  `PUB_RELAY_GIT_<ID>_TOKEN` or `tokens/git-<id>.token` for a git source.
+  Token files go in the pub_relay home, or beside the config when there is
+  none.
+- **Client tokens can be generated.** A new client token starts on
+  `generate → env var`. 64 random hex digits go either into `pub_relay.env`
+  or into a private token file. The token is never shown, and it is written
+  only when you save.
 - **Secure by default.** When you make the relay reachable by others (any
   host other than loopback, a trusted proxy, or a public URL), the wizard
   offers to generate a client token at once.
@@ -748,8 +764,8 @@ packages with their package list), routes, git sources and security.
 
 Keys: `↑↓` move, `Enter` opens or edits, `a` adds, `x` removes, `p` lists a
 git view's packages, `Esc` goes back, `q` quits. In a form, `Tab`/`↑↓` move
-between fields, `Space` or `←→` change a choice, `End` jumps to Submit and
-`Esc` cancels.
+between fields, `Space` or `←→` change a choice, `→` in an empty field fills
+in its suggestion, `End` jumps to Submit and `Esc` cancels.
 
 ## Dashboard
 
@@ -1249,7 +1265,7 @@ typo is caught rather than silently ignored.
 | `server.port` | `8080` | Port to listen on. |
 | `server.public_url` | from `Host` | External base URL, used to build rewritten archive URLs. Set it behind a proxy or when the relay is under a sub-path. |
 | `server.trust_proxy_headers` | `false` | Honour `X-Forwarded-Proto/-Host/-Prefix/-For`. Enable only behind a proxy that sets them. |
-| `server.max_request_body` | `64KB` | Largest request body accepted. The relay is read-only. |
+| `server.max_request_body` | `64KiB` | Largest request body accepted. The relay is read-only. |
 | `server.max_url_length` | `4096` | Longest request URI accepted. |
 | `cache.directory` | `<pub_relay home>/cache` for the home configuration or no configuration; otherwise `.pub_relay_cache` next to the file | Persistent cache root. See [Where the configuration and cache live](#where-the-configuration-and-cache-live). |
 | `cache.metadata_ttl` | `10m` | How long a listing is reused before revalidating. |

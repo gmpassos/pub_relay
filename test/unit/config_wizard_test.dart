@@ -252,11 +252,17 @@ void main() {
     final w = await Wizard.start(s);
     await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
     await w.press(['alice', Keys.down]);
-    // Token from: none → env var → file → generate → env var → generate → file
-    await w.press([Keys.right, Keys.right, Keys.right, Keys.right]);
+    // Token from: none, env var, file, generate → env var (where a new token
+    // starts), generate → file.
+    expect(w.screen, contains('generate → env var'));
+    await w.press([Keys.right]);
     await w.submitFromTop();
-    final file = p.join(dir.path, 'tokens', 'alice.token');
-    expect(s.document.get(['auth', 'tokens', 0, 'token_file']), file);
+    // Stored relative to the config, which sits in the home here.
+    expect(
+      s.document.get(['auth', 'tokens', 0, 'token_file']),
+      p.join('tokens', 'client-alice.token'),
+    );
+    final file = p.join(dir.path, 'tokens', 'client-alice.token');
     expect(File(file).existsSync(), isFalse); // written on save
     await w.escape();
     await w.press(['s', Keys.enter, 'y']);
@@ -265,6 +271,86 @@ void main() {
     if (!Platform.isWindows) {
       expect(File(file).statSync().modeString(), 'rw-------');
     }
+  });
+
+  test('token forms say how to choose, and suggest where tokens go', () async {
+    final s = session('server:\n  host: 127.0.0.1\n')..isNew = false;
+    final w = await Wizard.start(s);
+    await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
+    expect(w.screen, contains('Space/←→ choose'));
+    // Nothing to suggest until the token has a name.
+    await w.press([Keys.down, Keys.down]);
+    expect(w.screen, isNot(contains('PUB_RELAY_TOKEN_')));
+    await w.press([Keys.home, 'build bot', Keys.down]);
+    expect(w.screen, contains('Space/←→ picks the source'));
+    // The suggestion shows in the empty field, after the caret.
+    await w.press([Keys.down]);
+    expect(w.screen, contains('▏PUB_RELAY_TOKEN_BUILD_BOT'));
+    // It follows the source.
+    await w.press([Keys.up, Keys.right, Keys.down]); // generate → file
+    expect(
+      w.screen,
+      contains('▏${p.join('tokens', 'client-build_bot.token')}'),
+    );
+
+    // An existing variable must be named: blank is refused, → names it.
+    await w.press([Keys.up, Keys.left, Keys.left, Keys.left]); // env var
+    await w.submitFromTop();
+    expect(w.screen, contains('enter the variable name'));
+    expect(s.document.get(['auth']), isNull);
+    await w.press([Keys.home, Keys.down, Keys.down, Keys.right]);
+    await w.submitFromTop();
+    expect(
+      s.document.get(['auth', 'tokens', 0, 'token_env']),
+      'PUB_RELAY_TOKEN_BUILD_BOT',
+    );
+
+    // Editing: clear the field, pick file, and → fills in the suggestion.
+    await w.press([Keys.enter, Keys.down, Keys.down]);
+    await w.press([for (var i = 0; i < 25; i++) Keys.backspace]);
+    await w.press([Keys.up, Keys.right, Keys.down, Keys.right]); // file, →
+    expect(
+      w.screen,
+      contains('${p.join('tokens', 'client-build_bot.token')}▏'),
+    );
+    await w.submitFromTop();
+    expect(
+      s.document.get(['auth', 'tokens', 0, 'token_file']),
+      p.join('tokens', 'client-build_bot.token'),
+    );
+    expect(s.document.get(['auth', 'tokens', 0, 'token_env']), isNull);
+    await w.press([#esc, 'q', 'y']);
+    await w.done;
+  });
+
+  test('an upstream token variable: suggested, refused blank', () async {
+    final s = session(starterConfig())..isNew = false;
+    final w = await Wizard.start(s);
+    await w.press([for (var i = 0; i < 4; i++) Keys.down, Keys.enter, 'a']);
+    await w.press([Keys.down, Keys.enter]); // Submit: hosted repository
+    expect(w.screen, contains('Space/←→ choose'));
+    await w.press(['onepub', Keys.down, 'https://onepub.dev/api/your-org-id/']);
+    await w.down(2); // Token from
+    // The URL is typed as one key per character; let the form catch up.
+    await pump(60);
+    expect(w.screen, contains('Space/←→ picks the source'));
+    await w.press([Keys.right]); // env var
+    await w.down(1);
+    expect(w.screen, contains('▏PUB_RELAY_UPSTREAM_ONEPUB_TOKEN'));
+    await w.submitFromTop();
+    expect(w.screen, contains('enter the variable name'));
+    // Id, URL, Auth mode, Token, then Var / file.
+    await w.press([Keys.home, for (var i = 0; i < 4; i++) Keys.down]);
+    expect(w.screen, contains('▏PUB_RELAY_UPSTREAM_ONEPUB_TOKEN'));
+    await w.press([Keys.right]);
+    await w.submitFromTop();
+    await w.press(['n']); // no route
+    expect(
+      s.document.get(['upstreams', 1, 'auth', 'token_env']),
+      'PUB_RELAY_UPSTREAM_ONEPUB_TOKEN',
+    );
+    await w.press([#esc, 'q', 'y']);
+    await w.done;
   });
 
   test('form errors keep the form open', () async {
@@ -279,6 +365,168 @@ void main() {
     expect(w.screen, contains('Advanced fields shown'));
     await w.press(['q']);
     await w.done; // nothing changed: quits at once
+  });
+
+  group('suggestions', () {
+    test('built-in defaults and the cache directory; → accepts', () async {
+      final s = session('server:\n  port: 8080\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([Keys.enter]); // Server
+      // Host is empty: its default is offered, with how to take it.
+      expect(w.screen, contains('▏127.0.0.1'));
+      expect(w.screen, contains('→ accepts the suggestion'));
+      await w.press([Keys.right]);
+      expect(w.screen, contains('127.0.0.1▏'));
+      // Public URL has no default and nothing to suggest.
+      await w.press([Keys.down, Keys.down]);
+      expect(w.screen, isNot(contains('→ accepts the suggestion')));
+      await w.submitFromTop();
+      expect(s.document.get(['server', 'host']), '127.0.0.1');
+
+      // A blank field still means "the default": nothing is written.
+      await w.press([Keys.down, Keys.enter]); // Cache
+      expect(w.screen, contains('▏cache')); // relative to the config
+      await w.submitFromTop();
+      expect(s.document.get(['cache', 'directory']), isNull);
+      await w.press(['q', 'y']);
+      await w.done;
+    });
+
+    test('upstream URL, route prefix and upstream, default upstream', () async {
+      final s = session(
+        'upstreams:\n'
+        '  - id: pub-dev\n'
+        '    url: https://pub.dev\n'
+        '  - id: onepub\n'
+        '    url: https://onepub.example/\n'
+        'routes:\n'
+        '  - prefix: /\n'
+        '    upstream: pub-dev\n',
+      )..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 4; i++) Keys.down, Keys.enter, 'a']);
+      await w.press([Keys.down, Keys.enter]); // hosted repository
+      await w.press(['pubdev', Keys.down]);
+      expect(w.screen, contains('▏https://pub.dev'));
+      await w.press(['x', Keys.backspace]); // typed text hides it
+      await w.press([#esc, #esc]);
+
+      // Routes: the upstream no route serves yet.
+      await w.press([Keys.down, Keys.enter, 'a']);
+      expect(w.screen, contains('▏/onepub/'));
+      await w.press([Keys.right, Keys.down]);
+      expect(w.screen, contains('▏onepub'));
+      await w.press([Keys.right]);
+      await w.submitFromTop();
+      expect(s.document.get(['routes', 1, 'prefix']), '/onepub/');
+      expect(
+        '${s.document.get(['routes', 1, 'upstream'])}',
+        contains('onepub'),
+      );
+
+      // The default upstream: pub-dev, being listed.
+      await w.press(['d']);
+      expect(w.screen, contains('▏pub-dev'));
+      await w.press([#esc, #esc, 'q', 'y']);
+      await w.done;
+    });
+
+    test('git source URL and username, view source and repositories', () async {
+      final s = session(
+        'git:\n'
+        '  sources:\n'
+        '    - id: gh\n'
+        '      url: https://github.com\n'
+        '      repositories: [acme/*]\n',
+      )..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press(['A']); // advanced fields: the username is one
+      await w.press([for (var i = 0; i < 6; i++) Keys.down, Keys.enter, 'a']);
+      await w.press(['gitlab-corp', Keys.down]);
+      expect(w.screen, contains('▏https://gitlab.com'));
+      await w.press([Keys.right]);
+      expect(w.screen, contains('oauth2')); // the username, unfocused
+      // Repositories: the owner the file already uses.
+      await w.press([Keys.down]);
+      expect(w.screen, contains('▏acme/*'));
+      await w.press([#esc, #esc]);
+
+      // A git packages upstream: its source and convention repository.
+      await w.press([Keys.up, Keys.up, Keys.enter, 'a']);
+      await w.press([Keys.right, Keys.down, Keys.enter]); // git packages
+      expect(w.screen, contains('acme/{{package}}'));
+      expect(w.screen, contains('v{{version}}')); // the tag pattern default
+      await w.press(['acme', Keys.down, Keys.right]);
+      await w.press([Keys.down, Keys.right]);
+      await w.submitFromTop();
+      expect(s.document.get(['upstreams', 1, 'git', 'source']), 'gh');
+      expect(
+        s.document.get(['upstreams', 1, 'git', 'convention', 'repository']),
+        'acme/{{package}}',
+      );
+
+      // A package: the repository follows its name.
+      await w.press([Keys.end, Keys.up, 'p', 'a', 'tools', Keys.down]);
+      expect(w.screen, contains('▏acme/tools'));
+      await w.press([Keys.right]);
+      await w.submitFromTop();
+      expect(
+        s.document.get(['upstreams', 1, 'git', 'packages', 'tools']),
+        'acme/tools',
+      );
+      await w.press([#esc, #esc, 'q', 'y']);
+      await w.done;
+    });
+
+    test('an upstream cache field suggests the inherited value', () async {
+      final s = session(
+        'cache:\n'
+        '  metadata_ttl: 1h\n'
+        'upstreams:\n'
+        '  - id: onepub\n'
+        '    url: https://onepub.example/\n',
+      )..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press(['A']); // every cache field
+      await w.press([for (var i = 0; i < 4; i++) Keys.down, Keys.enter]);
+      await w.press([Keys.enter]); // edit onepub
+      final screen = w.screen;
+      // The file's own policy (1h), not the built-in 10m; the not-found TTL
+      // is not set globally, so it offers the built-in 1m.
+      expect(screen, contains('1h'));
+      expect(screen, isNot(contains('10m')));
+      expect(screen, contains('1m'));
+      await w.press([#esc, #esc, 'q']);
+      await w.done;
+    });
+
+    test('no /pub-dev/ route suggested: pub-dev is served at /', () async {
+      final s = session('server:\n  port: 8080\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 5; i++) Keys.down, Keys.enter, 'a']);
+      expect(w.screen, contains('Prefix'));
+      expect(w.screen, isNot(contains('/pub-dev/')));
+      await w.press([#esc, #esc, 'q']);
+      await w.done;
+    });
+
+    test("security: this machine's networks", () async {
+      final s = session('server:\n  port: 8080\n')
+        ..isNew = false
+        ..localNetworks = const ['192.168.1.0/24'];
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 7; i++) Keys.down, Keys.enter]);
+      expect(w.screen, contains('▏127.0.0.1/32, ::1/128, 192.168.1.0/24'));
+      await w.press([Keys.right]);
+      await w.submitFromTop();
+      expect(s.document.get(['security', 'allowed_networks']), [
+        '127.0.0.1/32',
+        '::1/128',
+        '192.168.1.0/24',
+      ]);
+      await w.press(['q', 'y']);
+      await w.done;
+    });
   });
 
   group('review fixes', () {
@@ -307,11 +555,13 @@ void main() {
       final s = session('server:\n  port: 8080\n')..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['ci', Keys.down, Keys.right]); // env var, no name
+      // env var (two steps back from generate → env var), a bad name.
+      await w.press(['ci', Keys.down, Keys.left, Keys.left, Keys.down, 'C I']);
       await w.submitFromTop();
       expect(w.screen, contains('is not a valid environment variable name'));
       expect(s.document.get(['auth']), isNull);
-      await w.press([Keys.home, Keys.down, Keys.down, 'CI_TOKEN']);
+      await w.press([Keys.home, Keys.down, Keys.down]);
+      await w.press([for (var i = 0; i < 3; i++) Keys.backspace, 'CI_TOKEN']);
       await w.submitFromTop();
       expect(s.document.listAt(['auth', 'tokens']), [
         {'name': 'ci', 'token_env': 'CI_TOKEN'},
@@ -378,14 +628,13 @@ auth:
     });
 
     test('generating into an existing token file is refused', () async {
-      final existing = File(p.join(dir.path, 'tokens', 'alice.token'))
+      final existing = File(p.join(dir.path, 'tokens', 'client-alice.token'))
         ..createSync(recursive: true)
         ..writeAsStringSync('in-use\n');
       final s = session('server:\n  port: 8080\n')..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['alice', Keys.down]);
-      await w.press([Keys.right, Keys.right, Keys.right, Keys.right]);
+      await w.press(['alice', Keys.down, Keys.right]); // generate → file
       await w.submitFromTop();
       expect(w.screen, contains('already exists'));
       expect(s.document.get(['auth']), isNull);
@@ -399,8 +648,8 @@ auth:
       final s = session('server:\n  port: 8080\n')..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['ci', Keys.down, Keys.right, Keys.right, Keys.right]);
-      await w.submitFromTop(); // generate → env var
+      await w.press(['ci']);
+      await w.submitFromTop(); // generate → env var, where a new token starts
       expect(s.pendingSecrets, hasLength(1));
       await w.press([Keys.home, 'x', 'y', #esc]);
       await w.press(['s']);
@@ -421,8 +670,7 @@ auth:
       )..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['bob', Keys.down]);
-      await w.press([Keys.right, Keys.right, Keys.right, Keys.right]);
+      await w.press(['bob', Keys.down, Keys.right]); // generate → file
       await w.press([Keys.down, 'secrets/bob.token']);
       await w.submitFromTop();
       expect(
@@ -447,8 +695,7 @@ auth:
       )..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['ci', Keys.down, Keys.right, Keys.right, Keys.right]);
-      await w.press([Keys.down, 'ONEPUB_TOKEN']);
+      await w.press(['ci', Keys.down, Keys.down, 'ONEPUB_TOKEN']);
       await w.submitFromTop();
       expect(w.screen, contains('already set in pub_relay.env'));
       await w.press([Keys.home, Keys.down, Keys.down]);
@@ -656,14 +903,12 @@ security:
       final s = session(text)..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['x']);
+      // Back three steps from generate → env var to none.
+      await w.press(['x', Keys.down, Keys.left, Keys.left, Keys.left]);
       await w.submitFromTop(); // source none
       expect(w.screen, contains('A client token needs a source.'));
-      await w.press([Keys.home, Keys.down, Keys.right, Keys.right]); // file
-      await w.submitFromTop();
-      expect(w.screen, contains('enter the token file path'));
-      // From "file", one step on is "generate → env var".
-      await w.press([Keys.home, Keys.down, Keys.right]);
+      // Forward three steps to generate → env var again.
+      await w.press([Keys.home, Keys.down, Keys.right, Keys.right, Keys.right]);
       await w.press([Keys.down, 'bad name']);
       await w.submitFromTop();
       expect(w.screen, contains('"bad name" is not a valid'));

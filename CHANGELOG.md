@@ -1,3 +1,53 @@
+## 3.0.1
+
+### Changed
+
+- **`config wizard`: choices say how to change them.** Every form with a
+  choice says `Space/←→ choose` in its key hint, and a token's source field
+  says so in its help line. Before, nothing showed that the arrows pick the
+  token source.
+- **`config wizard`: token variables and files get suggested names.** Once
+  the token has a name (or the upstream an id), the empty "Var / file"
+  field shows a suggestion that follows the source you pick: press → to
+  fill it in. A generated token left blank takes it; an existing variable
+  or file must still be named. The suggestions are `PUB_RELAY_TOKEN_<NAME>`
+  or `tokens/client-<name>.token` for a client token,
+  `PUB_RELAY_UPSTREAM_<ID>_TOKEN` or `tokens/upstream-<id>.token` for an
+  upstream, and `PUB_RELAY_GIT_<ID>_TOKEN` or `tokens/git-<id>.token` for a
+  git source. Token files go in the pub_relay home. They are written
+  relative to the config when it sits there (as the loader reads them), so
+  a generated client token file is now stored as
+  `tokens/client-<name>.token` rather than `<home>/tokens/<name>.token`.
+  Characters other than letters, digits, `.`, `_` and `-` become `_` in the
+  names.
+- **`config wizard`: other empty fields suggest a value too**, shown dimmed;
+  → fills it in, and the help line says so. A blank field still means the
+  built-in default, so a suggestion is written only when you accept it.
+  - A hosted upstream named `pub-dev` (or `pubdev`, `pub`): `https://pub.dev`.
+  - A new route: `/<id>/` for the first upstream no route serves yet (the
+    default upstream is already served at `/`); its upstream follows the
+    prefix (`/onepub/` → `onepub`).
+  - The default upstream: `pub-dev` when listed, else the first upstream.
+  - A git source named after a known host (`github`, `gitlab`, `bitbucket`,
+    `codeberg`): its URL. Its username follows the host (`oauth2` for
+    GitLab, `x-token-auth` for Bitbucket), and its repositories `<owner>/*`
+    from an owner the file already uses.
+  - A git packages upstream: the first git source, and
+    `<owner>/{{package}}` from the owner that source allows (`acme/*`). A
+    package's repository: `<owner>/<package>`.
+  - The cache directory: the one the relay uses by default.
+  - Allowed networks: `127.0.0.1/32`, `::1/128` and this machine's private
+    networks (as `/24`).
+  - An upstream's cache fields: the value it inherits from the file's
+    `cache:` section, else the built-in default.
+  - Every other field with a built-in default (timeouts, TTLs, sizes, port,
+    tag pattern…) offers that default.
+- The `server.max_request_body` default is documented as `64KiB` (65536
+  bytes, as the relay applies it); `64KB` read as 64000.
+- **`config wizard`: a new client token starts on `generate → env var`**
+  instead of `none`, which a client token cannot use.
+- Requires omnytui 1.1.0, for suggestions in text fields.
+
 ## 3.0.0
 
 ### Breaking

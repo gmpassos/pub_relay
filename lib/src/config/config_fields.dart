@@ -274,7 +274,7 @@ abstract final class ConfigFields {
       'Max request',
       FieldKind.size,
       help: 'Largest request body accepted.',
-      defaultText: '64KB',
+      defaultText: '64KiB',
       advanced: true,
     ),
     ConfigField(

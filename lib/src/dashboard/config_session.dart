@@ -68,6 +68,11 @@ class ConfigSession {
   /// Tokens generated in this session, written on [save].
   final List<PendingSecret> pendingSecrets = [];
 
+  /// This machine's private networks as CIDRs (see `localNetworkCidrs`),
+  /// suggested for `security.allowed_networks`. Filled in the background
+  /// once the session opens, so it may be empty at first.
+  List<String> localNetworks = const [];
+
   ConfigSession({
     required this.path,
     required this.document,

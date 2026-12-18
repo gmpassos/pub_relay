@@ -588,6 +588,102 @@ class ConfigWizardView {
     return f.required ? values : ['(default)', ...values];
   }
 
+  /// The key hint of a wizard form with [fields]. It names Space/←→ when a
+  /// field is a choice or a toggle: typing does nothing on those, so without
+  /// it a choice such as the token source looked impossible to change.
+  static String _formHint(List<FormField> fields) => [
+    if (fields.any(
+      (f) => f.kind == FormFieldKind.choice || f.kind == FormFieldKind.toggle,
+    ))
+      'Space/←→ choose',
+    'Enter on Submit saves',
+    'Esc cancels',
+  ].join(' · ');
+
+  /// The key of the field naming an item of [group]: a client token's
+  /// `name`, else the upstream's or git source's `id`.
+  static String _ownerKey(FieldGroup group) =>
+      identical(group, ConfigFields.clientToken) ? 'name' : 'id';
+
+  /// The suggested places of the token of [group]'s item named [owner]: an
+  /// env var name and a token file in the pub_relay home (else beside the
+  /// config file). Offered in the "Var / file" field, and used when a
+  /// generated token's field is left blank.
+  ///
+  /// Client tokens are named after the token's name; upstream and git-source
+  /// tokens after their id, with the kind in the file name so a client
+  /// token, an upstream and a git source never share a file. The file
+  /// is relative to the config's directory when inside it (the loader reads
+  /// token files relative to the config), so the config stays portable.
+  ({String env, String file}) _secretDefaults(FieldGroup group, String owner) {
+    final named = owner.isEmpty ? 'client' : owner;
+    final envSlug = named.toUpperCase().replaceAll(RegExp('[^A-Z0-9_]'), '_');
+    final fileSlug = named.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final configDir = p.dirname(p.absolute(session.path));
+    final home = session.home ?? configDir;
+    String inHome(String name) {
+      final file = p.join(home, 'tokens', name);
+      return p.isWithin(configDir, file)
+          ? p.relative(file, from: configDir)
+          : file;
+    }
+
+    if (identical(group, ConfigFields.clientToken)) {
+      // `client-`, like `upstream-`/`git-` below: every kind has its own
+      // prefix, so a client token named `upstream-x` never shares the file
+      // of upstream `x`'s token.
+      return (
+        env: 'PUB_RELAY_TOKEN_$envSlug',
+        file: inHome('client-$fileSlug.token'),
+      );
+    }
+    final kind = identical(group, ConfigFields.gitSource) ? 'git' : 'upstream';
+    return (
+      env: 'PUB_RELAY_${kind.toUpperCase()}_${envSlug}_TOKEN',
+      file: inHome('$kind-$fileSlug.token'),
+    );
+  }
+
+  /// The value a "Var / file" field of [group] suggests, read live from the
+  /// form's [fields] on every render: the env var or the file of
+  /// [_secretDefaults] for the source chosen in the field keyed [fromKey]
+  /// and the name or id typed so far. None until a name or id is typed, or
+  /// for a source that reads no variable or file.
+  String? _secretSuggestion(
+    FieldGroup group,
+    List<FormField> fields,
+    String fromKey,
+  ) {
+    String? valueOf(String key) {
+      for (final f in fields) {
+        if (f.key == key) return f.value;
+      }
+      return null;
+    }
+
+    final owner = valueOf(_ownerKey(group))?.trim() ?? '';
+    if (owner.isEmpty) return null;
+    final defaults = _secretDefaults(group, owner);
+    return switch (valueOf(fromKey)) {
+      'env var' || 'generate → env var' => defaults.env,
+      'file' || 'generate → file' => defaults.file,
+      _ => null,
+    };
+  }
+
+  /// The [_secretDefaults] of the item at [target] once [values] (a parsed
+  /// form of [group]) are applied: the name or id just entered, else the
+  /// stored one.
+  ({String env, String file}) _secretDefaultsAt(
+    FieldGroup group,
+    List<Object> target,
+    Map<String, Object?> values,
+  ) {
+    final ownerKey = _ownerKey(group);
+    final owner = values[ownerKey] ?? _doc.get([...target, ownerKey]);
+    return _secretDefaults(group, owner?.toString() ?? '');
+  }
+
   /// Secret sources offered for [f]; [generate] adds "generate" (client
   /// tokens), [inline] keeps an existing inline `token:`.
   static List<String> _secretSources(
@@ -650,7 +746,7 @@ class ConfigWizardView {
                 f.label,
                 sources,
                 value: preset['${f.key}#from'] ?? source,
-                help: _help(f),
+                help: 'Space/←→ picks the source. ${_help(f)}',
                 key: '${f.key}#from',
               ),
             )
@@ -659,9 +755,12 @@ class ConfigWizardView {
                 'Var / file',
                 value: preset['${f.key}#value'] ?? value,
                 help:
-                    'The environment variable name (env var) or the token '
-                    'file path (file). For generate: blank picks a name.',
+                    'Env var name or token file path. A generated token '
+                    'left blank takes the suggestion.',
                 key: '${f.key}#value',
+                // `out` is the list being built: read live as the user
+                // types the name and picks the source.
+                suggest: () => _secretSuggestion(group, out, '${f.key}#from'),
               ),
             );
         default:
@@ -671,11 +770,214 @@ class ConfigWizardView {
               value: preset[f.key] ?? f.display(current),
               help: _help(f),
               key: f.key,
+              // Read live from `out`, so it follows the other fields.
+              suggest: () => _suggestionFor(group, f, out),
             ),
           );
       }
     }
     return out;
+  }
+
+  // ------------------------------------------------------------ suggestions
+
+  /// The value an empty text field [f] of [group] offers (→ fills it in),
+  /// from the form's [fields] as typed so far and the rest of the file; else
+  /// the field's built-in default, when that is a plain value. A blank field
+  /// still means "unset": a suggestion is only written when accepted.
+  String? _suggestionFor(
+    FieldGroup group,
+    ConfigField f,
+    List<FormField> fields,
+  ) {
+    String valueOf(String key) {
+      for (final field in fields) {
+        if (field.key == key) return field.value.trim();
+      }
+      return '';
+    }
+
+    final specific = switch ((group.id, f.key)) {
+      ('upstream', 'url') => _knownHostedUrl(valueOf('id')),
+      ('route', 'prefix') => _suggestRoutePrefix(valueOf('upstream')),
+      ('route', 'upstream') => _suggestRouteUpstream(valueOf('prefix')),
+      ('root', 'default_upstream') => _suggestDefaultUpstream(),
+      ('git-source', 'url') => _knownGitHost(valueOf('id')),
+      ('git-source', 'repositories') => switch (_knownGitOwner()) {
+        final owner? => '$owner/*',
+        null => null,
+      },
+      // An upstream's cache fields inherit the file's `cache:` policy, not
+      // the built-in default: suggest what it would actually get.
+      ('upstream', final key) when key.startsWith('cache.') => switch (_doc.get(
+        ['cache', key.substring('cache.'.length)],
+      )) {
+        final Object inherited => '$inherited',
+        null => null,
+      },
+      ('git-source', 'auth.username') => _gitUsernameFor(valueOf('url')),
+      ('git-view', 'git.source') => _gitSourceIds().firstOrNull,
+      ('git-view', 'git.convention.repository') => switch (_gitOwner(
+        valueOf('git.source').isEmpty
+            ? _gitSourceIds().firstOrNull
+            : valueOf('git.source'),
+      )) {
+        final owner? => '$owner/{{package}}',
+        null => null,
+      },
+      ('git-package', 'repository') => switch ((
+        _gitOwner('${_doc.get(['upstreams', _packagesOf, 'git', 'source'])}'),
+        valueOf('name'),
+      )) {
+        (final owner?, final name) when name.isNotEmpty => '$owner/$name',
+        _ => null,
+      },
+      ('cache', 'directory') => _suggestCacheDirectory(),
+      ('security', 'allowed_networks') => [
+        '127.0.0.1/32',
+        '::1/128',
+        ...session.localNetworks,
+      ].join(', '),
+      _ => null,
+    };
+    if (specific != null) return specific;
+    // A default such as "none (token when a token is set)" describes rather
+    // than names a value: only a single word is offered.
+    final fallback = f.defaultText;
+    return fallback == null || fallback.contains(RegExp(r'\s'))
+        ? null
+        : fallback;
+  }
+
+  /// The URL of a well-known hosted repository named by upstream [id]:
+  /// pub.dev for `pub-dev` and its spellings.
+  static String? _knownHostedUrl(String id) =>
+      const {
+        'pub-dev',
+        'pubdev',
+        'pub_dev',
+        'pub.dev',
+        'pub',
+      }.contains(id.toLowerCase())
+      ? 'https://pub.dev'
+      : null;
+
+  /// The URL of a well-known git host named in git source [id] (`github`,
+  /// `github-acme`, …).
+  static String? _knownGitHost(String id) {
+    final lower = id.toLowerCase();
+    for (final MapEntry(key: name, value: url) in const {
+      'github': 'https://github.com',
+      'gitlab': 'https://gitlab.com',
+      'bitbucket': 'https://bitbucket.org',
+      'codeberg': 'https://codeberg.org',
+    }.entries) {
+      if (lower.contains(name)) return url;
+    }
+    return null;
+  }
+
+  /// The user name a git host expects with a token, where it is not the
+  /// `x-access-token` default: GitLab takes `oauth2`, Bitbucket
+  /// `x-token-auth`. `null` lets the default be suggested.
+  static String? _gitUsernameFor(String url) {
+    final lower = url.toLowerCase();
+    if (lower.contains('gitlab')) return 'oauth2';
+    if (lower.contains('bitbucket')) return 'x-token-auth';
+    return null;
+  }
+
+  /// The upstream ids of the file; `pub-dev` alone when it lists none (the
+  /// built-in upstream).
+  List<String> _upstreamIds() {
+    if (_doc.get(const ['upstreams']) == null) return const ['pub-dev'];
+    return [
+      for (final u in _doc.listAt(const ['upstreams']))
+        if (u is Map && u['id'] != null) '${u['id']}',
+    ];
+  }
+
+  /// The git source ids of the file.
+  List<String> _gitSourceIds() => [
+    for (final s in _doc.listAt(const ['git', 'sources']))
+      if (s is Map && s['id'] != null) '${s['id']}',
+  ];
+
+  /// The upstream ids the file's routes already serve.
+  Set<String> _routedUpstreams() => {
+    for (final r in _doc.listAt(const ['routes']))
+      if (r is Map)
+        for (final key in const ['upstream', 'upstreams'])
+          ...switch (r[key]) {
+            final List<Object?> ids => ids.map((id) => '$id'),
+            final Object id => ['$id'],
+            null => const <String>[],
+          },
+  };
+
+  /// A route prefix: `/<id>/` for the upstream typed in the route form
+  /// ([upstream], when it is one id), else for the first upstream no route
+  /// serves yet.
+  String? _suggestRoutePrefix(String upstream) {
+    if (upstream.isNotEmpty && !upstream.contains(',')) return '/$upstream/';
+    // The default upstream is already served at `/`.
+    final routed = {..._routedUpstreams(), ?_currentDefaultUpstream()};
+    final id = _upstreamIds().where((id) => !routed.contains(id)).firstOrNull;
+    return id == null ? null : '/$id/';
+  }
+
+  /// A route's upstream: the one whose id is the [prefix] (`/onepub/` →
+  /// `onepub`).
+  String? _suggestRouteUpstream(String prefix) {
+    final id = prefix.replaceAll('/', '');
+    return id.isNotEmpty && _upstreamIds().contains(id) ? id : null;
+  }
+
+  /// The upstream served at `/`: `default_upstream` when set, else the one
+  /// the loader picks (pub-dev when listed, else the first).
+  String? _currentDefaultUpstream() =>
+      _doc.get(const ['default_upstream'])?.toString() ??
+      _suggestDefaultUpstream();
+
+  /// The owner of the repositories already in the file: the first of the
+  /// git sources' patterns (`acme` for `acme/*`), for a new git source.
+  String? _knownGitOwner() {
+    for (final id in _gitSourceIds()) {
+      if (_gitOwner(id) case final owner?) return owner;
+    }
+    return null;
+  }
+
+  /// The default upstream: `pub-dev` when listed, else the first upstream.
+  String? _suggestDefaultUpstream() {
+    final ids = _upstreamIds();
+    return ids.contains('pub-dev') ? 'pub-dev' : ids.firstOrNull;
+  }
+
+  /// The owner in the first repository pattern git source [sourceId]
+  /// allows (`acme` for `acme/*`), or `null`.
+  String? _gitOwner(String? sourceId) {
+    for (final s in _doc.listAt(const ['git', 'sources'])) {
+      if (s is! Map || '${s['id']}' != sourceId) continue;
+      final repos = s['repositories'];
+      final first = switch (repos) {
+        final List<Object?> list when list.isNotEmpty => '${list.first}',
+        final String one => one,
+        _ => null,
+      };
+      final owner = first?.split('/').first ?? '';
+      return owner.isEmpty || owner.contains('*') ? null : owner;
+    }
+    return null;
+  }
+
+  /// The cache directory the relay uses when the file sets none, relative
+  /// to the config when inside its directory (as the loader resolves it).
+  String _suggestCacheDirectory() {
+    final configDir = p.dirname(p.absolute(session.path));
+    final dir =
+        session.defaultCacheDirectory ?? p.join(configDir, '.pub_relay_cache');
+    return p.isWithin(configDir, dir) ? p.relative(dir, from: configDir) : dir;
   }
 
   /// The current value of [f] at [base]. A route's `upstream` field shows
@@ -806,14 +1108,15 @@ class ConfigWizardView {
     return a == b;
   }
 
-  /// Applies the secret choice ([source], [text]) of field [f] at [base];
-  /// [tokenName] names a generated token. Returns an error, or `null`.
+  /// Applies the secret choice ([source], [text]) of field [f] at [base].
+  /// A blank [text] picks the matching [defaults] entry (see
+  /// [_secretDefaults]). Returns an error, or `null`.
   String? _writeSecret(
     ConfigField f,
     List<Object> base,
     String source,
     String text, {
-    String? tokenName,
+    required ({String env, String file}) defaults,
   }) {
     final at = f.pathUnder(base);
     String? error;
@@ -824,22 +1127,27 @@ class ConfigWizardView {
         break;
       case 'inline (keep)':
         return null;
+      // An existing variable or file: the user must name it (→ fills in the
+      // suggestion). A blank one is refused rather than defaulted, since an
+      // invented name would be one nothing sets.
       case 'env var':
-        if (!isValidEnvName(text)) {
+        if (text.isEmpty) {
+          error = 'enter the variable name (→ fills in the suggestion)';
+        } else if (!isValidEnvName(text)) {
           error = '"$text" is not a valid environment variable name';
         }
         (setKey, set) = ('token_env', text);
       case 'file':
-        if (text.isEmpty) error = 'enter the token file path';
+        if (text.isEmpty) {
+          error = 'enter the token file path (→ fills in the suggestion)';
+        }
         (setKey, set) = ('token_file', text);
       case 'onepub login':
         (setKey, set) = ('token_from', 'onepub');
       case 'dart pub token':
         (setKey, set) = ('token_from', 'dart_pub');
       case 'generate → env var':
-        final name = text.isEmpty
-            ? 'PUB_RELAY_TOKEN_${(tokenName ?? 'client').toUpperCase().replaceAll(RegExp('[^A-Z0-9_]'), '_')}'
-            : text;
+        final name = text.isEmpty ? defaults.env : text;
         if (!isValidEnvName(name)) {
           error = '"$name" is not a valid environment variable name';
         } else if (session.envFile == null) {
@@ -865,10 +1173,7 @@ class ConfigWizardView {
         }
         (setKey, set) = ('token_env', name);
       case 'generate → file':
-        final home = session.home ?? p.dirname(p.absolute(session.path));
-        final file = text.isEmpty
-            ? p.join(home, 'tokens', '${tokenName ?? 'client'}.token')
-            : text;
+        final file = text.isEmpty ? defaults.file : text;
         // Written where the loader will read it: relative to the config.
         final resolved = session.resolveTokenFile(file);
         if (session.fileExists(resolved)) {
@@ -903,11 +1208,12 @@ class ConfigWizardView {
     String title, {
     void Function()? then,
   }) {
+    final fields = _formFields(group, base);
     _form = Form(
       title: '$title${_advanced ? '' : '   (A in the menu: advanced)'}',
-      hint: 'Enter on Submit saves · Esc cancels',
+      hint: _formHint(fields),
       labelWidth: 17,
-      fields: _formFields(group, base),
+      fields: fields,
       onCancel: () {
         if (_guided) _guided = false;
       },
@@ -958,11 +1264,12 @@ class ConfigWizardView {
   }) {
     final base = index == null ? null : [..._listPath, index];
     final oldId = index == null ? null : _doc.get([...base!, 'id']);
+    final fields = _formFields(group, base);
     _form = Form(
       title: index == null ? 'New ${title.toLowerCase()}' : title,
-      hint: 'Enter on Submit saves · Esc cancels',
+      hint: _formHint(fields),
       labelWidth: 17,
-      fields: _formFields(group, base),
+      fields: fields,
       onSubmit: (fields) async {
         final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {
@@ -981,7 +1288,13 @@ class ConfigWizardView {
           _write(group, target, parsed.values);
           for (final MapEntry(key: key, value: (source, text))
               in parsed.secrets.entries) {
-            final error = _writeSecret(group.field(key), target, source, text);
+            final error = _writeSecret(
+              group.field(key),
+              target,
+              source,
+              text,
+              defaults: _secretDefaultsAt(group, target, parsed.values),
+            );
             if (error != null) return error;
           }
           return null;
@@ -1066,18 +1379,23 @@ class ConfigWizardView {
   }) {
     final group = ConfigFields.clientToken;
     final base = index == null ? null : <Object>['auth', 'tokens', index];
+    final fields = _formFields(
+      group,
+      base,
+      generate: true,
+      // A new token starts on the usual choice: a generated token kept in
+      // pub_relay.env ("none" is never valid for a client token).
+      preset: generate || index == null
+          ? const {'#from': 'generate → env var'}
+          : const {},
+    );
     _form = Form(
       title: index == null ? 'New client token' : 'Client token',
-      hint: 'Enter on Submit saves · Esc cancels',
+      hint: _formHint(fields),
       labelWidth: 17,
       // Esc ends the guided walk, as in every section form.
       onCancel: () => _guided = false,
-      fields: _formFields(
-        group,
-        base,
-        generate: true,
-        preset: generate ? const {'#from': 'generate → env var'} : const {},
-      ),
+      fields: fields,
       onSubmit: (fields) async {
         final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {
@@ -1104,7 +1422,7 @@ class ConfigWizardView {
             target,
             source,
             text,
-            tokenName: name,
+            defaults: _secretDefaults(group, name),
           );
         });
         if (!ok) return false;
@@ -1126,11 +1444,12 @@ class ConfigWizardView {
     final group = ConfigFields.gitPackage;
     final mapPath = <Object>['upstreams', _packagesOf, 'git', 'packages'];
     final base = name == null ? null : [...mapPath, name];
+    final fields = _formFields(group, base);
     _form = Form(
       title: name == null ? 'New git package' : 'Git package $name',
-      hint: 'Enter on Submit saves · Esc cancels',
+      hint: _formHint(fields),
       labelWidth: 17,
-      fields: _formFields(group, base),
+      fields: fields,
       onSubmit: (fields) async {
         final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {
