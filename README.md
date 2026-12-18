@@ -739,9 +739,10 @@ packages with their package list), routes, git sources and security.
   `onepub login` / `dart pub token add`. Pick the source with `Space` or
   `←→`.
 - **Suggested names.** The empty "Var / file" field shows a suggestion that
-  follows the name (or id) and the source you pick. Press `→` to fill it in,
-  or leave the field blank to use it: `PUB_RELAY_TOKEN_<NAME>` or
-  `tokens/<name>.token` for a client token, `PUB_RELAY_UPSTREAM_<ID>_TOKEN`
+  follows the name (or id) and the source you pick. Press `→` to fill it in
+  (a generated token left blank takes it too): `PUB_RELAY_TOKEN_<NAME>` or
+  `tokens/client-<name>.token` for a client token,
+  `PUB_RELAY_UPSTREAM_<ID>_TOKEN`
   or `tokens/upstream-<id>.token` for an upstream, and
   `PUB_RELAY_GIT_<ID>_TOKEN` or `tokens/git-<id>.token` for a git source.
   Token files go in the pub_relay home, or beside the config when there is
@@ -1264,7 +1265,7 @@ typo is caught rather than silently ignored.
 | `server.port` | `8080` | Port to listen on. |
 | `server.public_url` | from `Host` | External base URL, used to build rewritten archive URLs. Set it behind a proxy or when the relay is under a sub-path. |
 | `server.trust_proxy_headers` | `false` | Honour `X-Forwarded-Proto/-Host/-Prefix/-For`. Enable only behind a proxy that sets them. |
-| `server.max_request_body` | `64KB` | Largest request body accepted. The relay is read-only. |
+| `server.max_request_body` | `64KiB` | Largest request body accepted. The relay is read-only. |
 | `server.max_url_length` | `4096` | Longest request URI accepted. |
 | `cache.directory` | `<pub_relay home>/cache` for the home configuration or no configuration; otherwise `.pub_relay_cache` next to the file | Persistent cache root. See [Where the configuration and cache live](#where-the-configuration-and-cache-live). |
 | `cache.metadata_ttl` | `10m` | How long a listing is reused before revalidating. |

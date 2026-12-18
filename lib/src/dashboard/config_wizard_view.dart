@@ -607,12 +607,12 @@ class ConfigWizardView {
 
   /// The suggested places of the token of [group]'s item named [owner]: an
   /// env var name and a token file in the pub_relay home (else beside the
-  /// config file). Offered in the "Var / file" field, and used when that
-  /// field is left blank.
+  /// config file). Offered in the "Var / file" field, and used when a
+  /// generated token's field is left blank.
   ///
   /// Client tokens are named after the token's name; upstream and git-source
-  /// tokens after their id, with the kind in the name so a client token, an
-  /// upstream and a git source of the same name never share a file. The file
+  /// tokens after their id, with the kind in the file name so a client
+  /// token, an upstream and a git source never share a file. The file
   /// is relative to the config's directory when inside it (the loader reads
   /// token files relative to the config), so the config stays portable.
   ({String env, String file}) _secretDefaults(FieldGroup group, String owner) {
@@ -629,7 +629,13 @@ class ConfigWizardView {
     }
 
     if (identical(group, ConfigFields.clientToken)) {
-      return (env: 'PUB_RELAY_TOKEN_$envSlug', file: inHome('$fileSlug.token'));
+      // `client-`, like `upstream-`/`git-` below: every kind has its own
+      // prefix, so a client token named `upstream-x` never shares the file
+      // of upstream `x`'s token.
+      return (
+        env: 'PUB_RELAY_TOKEN_$envSlug',
+        file: inHome('client-$fileSlug.token'),
+      );
     }
     final kind = identical(group, ConfigFields.gitSource) ? 'git' : 'upstream';
     return (
@@ -749,8 +755,8 @@ class ConfigWizardView {
                 'Var / file',
                 value: preset['${f.key}#value'] ?? value,
                 help:
-                    'Env var name or token file path. Left blank, the '
-                    'suggestion is used.',
+                    'Env var name or token file path. A generated token '
+                    'left blank takes the suggestion.',
                 key: '${f.key}#value',
                 // `out` is the list being built: read live as the user
                 // types the name and picks the source.
@@ -797,6 +803,18 @@ class ConfigWizardView {
       ('route', 'upstream') => _suggestRouteUpstream(valueOf('prefix')),
       ('root', 'default_upstream') => _suggestDefaultUpstream(),
       ('git-source', 'url') => _knownGitHost(valueOf('id')),
+      ('git-source', 'repositories') => switch (_knownGitOwner()) {
+        final owner? => '$owner/*',
+        null => null,
+      },
+      // An upstream's cache fields inherit the file's `cache:` policy, not
+      // the built-in default: suggest what it would actually get.
+      ('upstream', final key) when key.startsWith('cache.') => switch (_doc.get(
+        ['cache', key.substring('cache.'.length)],
+      )) {
+        final Object inherited => '$inherited',
+        null => null,
+      },
       ('git-source', 'auth.username') => _gitUsernameFor(valueOf('url')),
       ('git-view', 'git.source') => _gitSourceIds().firstOrNull,
       ('git-view', 'git.convention.repository') => switch (_gitOwner(
@@ -902,7 +920,8 @@ class ConfigWizardView {
   /// serves yet.
   String? _suggestRoutePrefix(String upstream) {
     if (upstream.isNotEmpty && !upstream.contains(',')) return '/$upstream/';
-    final routed = _routedUpstreams();
+    // The default upstream is already served at `/`.
+    final routed = {..._routedUpstreams(), ?_currentDefaultUpstream()};
     final id = _upstreamIds().where((id) => !routed.contains(id)).firstOrNull;
     return id == null ? null : '/$id/';
   }
@@ -912,6 +931,21 @@ class ConfigWizardView {
   String? _suggestRouteUpstream(String prefix) {
     final id = prefix.replaceAll('/', '');
     return id.isNotEmpty && _upstreamIds().contains(id) ? id : null;
+  }
+
+  /// The upstream served at `/`: `default_upstream` when set, else the one
+  /// the loader picks (pub-dev when listed, else the first).
+  String? _currentDefaultUpstream() =>
+      _doc.get(const ['default_upstream'])?.toString() ??
+      _suggestDefaultUpstream();
+
+  /// The owner of the repositories already in the file: the first of the
+  /// git sources' patterns (`acme` for `acme/*`), for a new git source.
+  String? _knownGitOwner() {
+    for (final id in _gitSourceIds()) {
+      if (_gitOwner(id) case final owner?) return owner;
+    }
+    return null;
   }
 
   /// The default upstream: `pub-dev` when listed, else the first upstream.
@@ -1093,14 +1127,21 @@ class ConfigWizardView {
         break;
       case 'inline (keep)':
         return null;
+      // An existing variable or file: the user must name it (→ fills in the
+      // suggestion). A blank one is refused rather than defaulted, since an
+      // invented name would be one nothing sets.
       case 'env var':
-        final name = text.isEmpty ? defaults.env : text;
-        if (!isValidEnvName(name)) {
-          error = '"$name" is not a valid environment variable name';
+        if (text.isEmpty) {
+          error = 'enter the variable name (→ fills in the suggestion)';
+        } else if (!isValidEnvName(text)) {
+          error = '"$text" is not a valid environment variable name';
         }
-        (setKey, set) = ('token_env', name);
+        (setKey, set) = ('token_env', text);
       case 'file':
-        (setKey, set) = ('token_file', text.isEmpty ? defaults.file : text);
+        if (text.isEmpty) {
+          error = 'enter the token file path (→ fills in the suggestion)';
+        }
+        (setKey, set) = ('token_file', text);
       case 'onepub login':
         (setKey, set) = ('token_from', 'onepub');
       case 'dart pub token':
