@@ -252,8 +252,10 @@ void main() {
     final w = await Wizard.start(s);
     await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
     await w.press(['alice', Keys.down]);
-    // Token from: none → env var → file → generate → env var → generate → file
-    await w.press([Keys.right, Keys.right, Keys.right, Keys.right]);
+    // Token from: none, env var, file, generate → env var (where a new token
+    // starts), generate → file.
+    expect(w.screen, contains('generate → env var'));
+    await w.press([Keys.right]);
     await w.submitFromTop();
     final file = p.join(dir.path, 'tokens', 'alice.token');
     expect(s.document.get(['auth', 'tokens', 0, 'token_file']), file);
@@ -265,6 +267,63 @@ void main() {
     if (!Platform.isWindows) {
       expect(File(file).statSync().modeString(), 'rw-------');
     }
+  });
+
+  test('token forms say how to choose, and suggest where tokens go', () async {
+    final s = session('server:\n  host: 127.0.0.1\n')..isNew = false;
+    final w = await Wizard.start(s);
+    await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
+    expect(w.screen, contains('Space/←→ choose'));
+    await w.press(['build bot', Keys.down]);
+    expect(w.screen, contains('Space/←→ picks the source'));
+    await w.press([Keys.down]);
+    expect(w.screen, contains('Blank: PUB_RELAY_TOKEN_<NAME>'));
+
+    // A blank env var takes the suggested name.
+    await w.press([Keys.up, Keys.left, Keys.left]); // env var
+    await w.submitFromTop();
+    expect(
+      s.document.get(['auth', 'tokens', 0, 'token_env']),
+      'PUB_RELAY_TOKEN_BUILD_BOT',
+    );
+
+    // Editing it suggests its own names; a blank file takes the path.
+    await w.press([Keys.enter, Keys.down, Keys.down]);
+    expect(w.screen, contains('Blank: PUB_RELAY_TOKEN_BUILD_BOT'));
+    await w.press([for (var i = 0; i < 25; i++) Keys.backspace]);
+    await w.press([Keys.up, Keys.right]); // env var → file
+    await w.submitFromTop();
+    expect(
+      s.document.get(['auth', 'tokens', 0, 'token_file']),
+      p.join(dir.path, 'tokens', 'build_bot.token'),
+    );
+    expect(s.document.get(['auth', 'tokens', 0, 'token_env']), isNull);
+    await w.press([#esc, 'q', 'y']);
+    await w.done;
+  });
+
+  test('a blank upstream token variable takes the suggested name', () async {
+    final s = session(starterConfig())..isNew = false;
+    final w = await Wizard.start(s);
+    await w.press([for (var i = 0; i < 4; i++) Keys.down, Keys.enter, 'a']);
+    await w.press([Keys.down, Keys.enter]); // Submit: hosted repository
+    expect(w.screen, contains('Space/←→ choose'));
+    await w.press(['onepub', Keys.down, 'https://onepub.dev/api/your-org-id/']);
+    await w.down(2); // Token from
+    // The URL is typed as one key per character; let the form catch up.
+    await pump(60);
+    expect(w.screen, contains('Space/←→ picks the source'));
+    await w.press([Keys.right]); // env var
+    await w.down(1);
+    expect(w.screen, contains('Blank: PUB_RELAY_UPSTREAM_<ID>_TOKEN'));
+    await w.submitFromTop();
+    await w.press(['n']); // no route
+    expect(
+      s.document.get(['upstreams', 1, 'auth', 'token_env']),
+      'PUB_RELAY_UPSTREAM_ONEPUB_TOKEN',
+    );
+    await w.press([#esc, 'q', 'y']);
+    await w.done;
   });
 
   test('form errors keep the form open', () async {
@@ -307,11 +366,13 @@ void main() {
       final s = session('server:\n  port: 8080\n')..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['ci', Keys.down, Keys.right]); // env var, no name
+      // env var (two steps back from generate → env var), a bad name.
+      await w.press(['ci', Keys.down, Keys.left, Keys.left, Keys.down, 'C I']);
       await w.submitFromTop();
       expect(w.screen, contains('is not a valid environment variable name'));
       expect(s.document.get(['auth']), isNull);
-      await w.press([Keys.home, Keys.down, Keys.down, 'CI_TOKEN']);
+      await w.press([Keys.home, Keys.down, Keys.down]);
+      await w.press([for (var i = 0; i < 3; i++) Keys.backspace, 'CI_TOKEN']);
       await w.submitFromTop();
       expect(s.document.listAt(['auth', 'tokens']), [
         {'name': 'ci', 'token_env': 'CI_TOKEN'},
@@ -384,8 +445,7 @@ auth:
       final s = session('server:\n  port: 8080\n')..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['alice', Keys.down]);
-      await w.press([Keys.right, Keys.right, Keys.right, Keys.right]);
+      await w.press(['alice', Keys.down, Keys.right]); // generate → file
       await w.submitFromTop();
       expect(w.screen, contains('already exists'));
       expect(s.document.get(['auth']), isNull);
@@ -399,8 +459,8 @@ auth:
       final s = session('server:\n  port: 8080\n')..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['ci', Keys.down, Keys.right, Keys.right, Keys.right]);
-      await w.submitFromTop(); // generate → env var
+      await w.press(['ci']);
+      await w.submitFromTop(); // generate → env var, where a new token starts
       expect(s.pendingSecrets, hasLength(1));
       await w.press([Keys.home, 'x', 'y', #esc]);
       await w.press(['s']);
@@ -421,8 +481,7 @@ auth:
       )..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['bob', Keys.down]);
-      await w.press([Keys.right, Keys.right, Keys.right, Keys.right]);
+      await w.press(['bob', Keys.down, Keys.right]); // generate → file
       await w.press([Keys.down, 'secrets/bob.token']);
       await w.submitFromTop();
       expect(
@@ -447,8 +506,7 @@ auth:
       )..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['ci', Keys.down, Keys.right, Keys.right, Keys.right]);
-      await w.press([Keys.down, 'ONEPUB_TOKEN']);
+      await w.press(['ci', Keys.down, Keys.down, 'ONEPUB_TOKEN']);
       await w.submitFromTop();
       expect(w.screen, contains('already set in pub_relay.env'));
       await w.press([Keys.home, Keys.down, Keys.down]);
@@ -656,14 +714,12 @@ security:
       final s = session(text)..isNew = false;
       final w = await Wizard.start(s);
       await w.press([Keys.down, Keys.down, Keys.down, Keys.enter, 'a']);
-      await w.press(['x']);
+      // Back three steps from generate → env var to none.
+      await w.press(['x', Keys.down, Keys.left, Keys.left, Keys.left]);
       await w.submitFromTop(); // source none
       expect(w.screen, contains('A client token needs a source.'));
-      await w.press([Keys.home, Keys.down, Keys.right, Keys.right]); // file
-      await w.submitFromTop();
-      expect(w.screen, contains('enter the token file path'));
-      // From "file", one step on is "generate → env var".
-      await w.press([Keys.home, Keys.down, Keys.right]);
+      // Forward three steps to generate → env var again.
+      await w.press([Keys.home, Keys.down, Keys.right, Keys.right, Keys.right]);
       await w.press([Keys.down, 'bad name']);
       await w.submitFromTop();
       expect(w.screen, contains('"bad name" is not a valid'));

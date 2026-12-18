@@ -588,6 +588,84 @@ class ConfigWizardView {
     return f.required ? values : ['(default)', ...values];
   }
 
+  /// The key hint of a wizard form with [fields]. It names Space/←→ when a
+  /// field is a choice or a toggle: typing does nothing on those, so without
+  /// it a choice such as the token source looked impossible to change.
+  static String _formHint(List<FormField> fields) => [
+    if (fields.any(
+      (f) => f.kind == FormFieldKind.choice || f.kind == FormFieldKind.toggle,
+    ))
+      'Space/←→ choose',
+    'Enter on Submit saves',
+    'Esc cancels',
+  ].join(' · ');
+
+  /// The suggested places of the token of [group]'s item named [owner],
+  /// used when its "Var / file" field is left blank: an env var name and a
+  /// token file path in the pub_relay home (else beside the config file).
+  ///
+  /// Client tokens are named after the token's name; upstream and git-source
+  /// tokens after their id, with the kind in the name so a client token, an
+  /// upstream and a git source of the same name never share a file.
+  ///
+  /// With a null [owner] (an item not named yet, for the help text) the
+  /// names carry a `<NAME>`/`<name>` (or `<ID>`/`<id>`) placeholder.
+  ({String env, String file}) _secretDefaults(FieldGroup group, String? owner) {
+    final ownerKey = identical(group, ConfigFields.clientToken) ? 'name' : 'id';
+    final named = owner == null || owner.isEmpty ? null : owner;
+    final envSlug = named == null
+        ? '<${ownerKey.toUpperCase()}>'
+        : named.toUpperCase().replaceAll(RegExp('[^A-Z0-9_]'), '_');
+    final fileSlug = named == null
+        ? '<$ownerKey>'
+        : named.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final home = session.home ?? p.dirname(p.absolute(session.path));
+    if (identical(group, ConfigFields.clientToken)) {
+      return (
+        env: 'PUB_RELAY_TOKEN_$envSlug',
+        file: p.join(home, 'tokens', '$fileSlug.token'),
+      );
+    }
+    final kind = identical(group, ConfigFields.gitSource) ? 'git' : 'upstream';
+    return (
+      env: 'PUB_RELAY_${kind.toUpperCase()}_${envSlug}_TOKEN',
+      file: p.join(home, 'tokens', '$kind-$fileSlug.token'),
+    );
+  }
+
+  /// The widest a form with a token field gets (the omnytui default is 74):
+  /// room for the suggested token file path on the one help row. A narrower
+  /// terminal still shrinks the form to fit.
+  static const _secretFormWidth = 100;
+
+  /// The help of a "Var / file" field: what a blank field picks, for the
+  /// item's current name or id, else a placeholder. The user's home is
+  /// shown as `~` so the path fits the help row.
+  String _secretValueHelp(FieldGroup group, List<Object>? base) {
+    final ownerKey = identical(group, ConfigFields.clientToken) ? 'name' : 'id';
+    final owner = base == null ? null : _doc.get([...base, ownerKey]);
+    final d = _secretDefaults(group, owner?.toString());
+    var file = d.file;
+    final userHome = session.processEnvironment['HOME'];
+    if (userHome != null && userHome.isNotEmpty && p.isWithin(userHome, file)) {
+      file = '~/${p.relative(file, from: userHome)}';
+    }
+    return 'Blank: ${d.env} or $file';
+  }
+
+  /// The [_secretDefaults] of the item at [target] once [values] (a parsed
+  /// form of [group]) are applied: the name or id just entered, else the
+  /// stored one.
+  ({String env, String file}) _secretDefaultsAt(
+    FieldGroup group,
+    List<Object> target,
+    Map<String, Object?> values,
+  ) {
+    final ownerKey = identical(group, ConfigFields.clientToken) ? 'name' : 'id';
+    final owner = values[ownerKey] ?? _doc.get([...target, ownerKey]);
+    return _secretDefaults(group, owner?.toString());
+  }
+
   /// Secret sources offered for [f]; [generate] adds "generate" (client
   /// tokens), [inline] keeps an existing inline `token:`.
   static List<String> _secretSources(
@@ -650,7 +728,7 @@ class ConfigWizardView {
                 f.label,
                 sources,
                 value: preset['${f.key}#from'] ?? source,
-                help: _help(f),
+                help: 'Space/←→ picks the source. ${_help(f)}',
                 key: '${f.key}#from',
               ),
             )
@@ -658,9 +736,7 @@ class ConfigWizardView {
               FormField.text(
                 'Var / file',
                 value: preset['${f.key}#value'] ?? value,
-                help:
-                    'The environment variable name (env var) or the token '
-                    'file path (file). For generate: blank picks a name.',
+                help: _secretValueHelp(group, base),
                 key: '${f.key}#value',
               ),
             );
@@ -806,14 +882,15 @@ class ConfigWizardView {
     return a == b;
   }
 
-  /// Applies the secret choice ([source], [text]) of field [f] at [base];
-  /// [tokenName] names a generated token. Returns an error, or `null`.
+  /// Applies the secret choice ([source], [text]) of field [f] at [base].
+  /// A blank [text] picks the matching [defaults] entry (see
+  /// [_secretDefaults]). Returns an error, or `null`.
   String? _writeSecret(
     ConfigField f,
     List<Object> base,
     String source,
     String text, {
-    String? tokenName,
+    required ({String env, String file}) defaults,
   }) {
     final at = f.pathUnder(base);
     String? error;
@@ -825,21 +902,19 @@ class ConfigWizardView {
       case 'inline (keep)':
         return null;
       case 'env var':
-        if (!isValidEnvName(text)) {
-          error = '"$text" is not a valid environment variable name';
+        final name = text.isEmpty ? defaults.env : text;
+        if (!isValidEnvName(name)) {
+          error = '"$name" is not a valid environment variable name';
         }
-        (setKey, set) = ('token_env', text);
+        (setKey, set) = ('token_env', name);
       case 'file':
-        if (text.isEmpty) error = 'enter the token file path';
-        (setKey, set) = ('token_file', text);
+        (setKey, set) = ('token_file', text.isEmpty ? defaults.file : text);
       case 'onepub login':
         (setKey, set) = ('token_from', 'onepub');
       case 'dart pub token':
         (setKey, set) = ('token_from', 'dart_pub');
       case 'generate → env var':
-        final name = text.isEmpty
-            ? 'PUB_RELAY_TOKEN_${(tokenName ?? 'client').toUpperCase().replaceAll(RegExp('[^A-Z0-9_]'), '_')}'
-            : text;
+        final name = text.isEmpty ? defaults.env : text;
         if (!isValidEnvName(name)) {
           error = '"$name" is not a valid environment variable name';
         } else if (session.envFile == null) {
@@ -865,10 +940,7 @@ class ConfigWizardView {
         }
         (setKey, set) = ('token_env', name);
       case 'generate → file':
-        final home = session.home ?? p.dirname(p.absolute(session.path));
-        final file = text.isEmpty
-            ? p.join(home, 'tokens', '${tokenName ?? 'client'}.token')
-            : text;
+        final file = text.isEmpty ? defaults.file : text;
         // Written where the loader will read it: relative to the config.
         final resolved = session.resolveTokenFile(file);
         if (session.fileExists(resolved)) {
@@ -903,11 +975,12 @@ class ConfigWizardView {
     String title, {
     void Function()? then,
   }) {
+    final fields = _formFields(group, base);
     _form = Form(
       title: '$title${_advanced ? '' : '   (A in the menu: advanced)'}',
-      hint: 'Enter on Submit saves · Esc cancels',
+      hint: _formHint(fields),
       labelWidth: 17,
-      fields: _formFields(group, base),
+      fields: fields,
       onCancel: () {
         if (_guided) _guided = false;
       },
@@ -958,11 +1031,13 @@ class ConfigWizardView {
   }) {
     final base = index == null ? null : [..._listPath, index];
     final oldId = index == null ? null : _doc.get([...base!, 'id']);
+    final fields = _formFields(group, base);
     _form = Form(
       title: index == null ? 'New ${title.toLowerCase()}' : title,
-      hint: 'Enter on Submit saves · Esc cancels',
+      hint: _formHint(fields),
       labelWidth: 17,
-      fields: _formFields(group, base),
+      maxWidth: _secretFormWidth,
+      fields: fields,
       onSubmit: (fields) async {
         final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {
@@ -981,7 +1056,13 @@ class ConfigWizardView {
           _write(group, target, parsed.values);
           for (final MapEntry(key: key, value: (source, text))
               in parsed.secrets.entries) {
-            final error = _writeSecret(group.field(key), target, source, text);
+            final error = _writeSecret(
+              group.field(key),
+              target,
+              source,
+              text,
+              defaults: _secretDefaultsAt(group, target, parsed.values),
+            );
             if (error != null) return error;
           }
           return null;
@@ -1066,18 +1147,24 @@ class ConfigWizardView {
   }) {
     final group = ConfigFields.clientToken;
     final base = index == null ? null : <Object>['auth', 'tokens', index];
+    final fields = _formFields(
+      group,
+      base,
+      generate: true,
+      // A new token starts on the usual choice: a generated token kept in
+      // pub_relay.env ("none" is never valid for a client token).
+      preset: generate || index == null
+          ? const {'#from': 'generate → env var'}
+          : const {},
+    );
     _form = Form(
       title: index == null ? 'New client token' : 'Client token',
-      hint: 'Enter on Submit saves · Esc cancels',
+      hint: _formHint(fields),
       labelWidth: 17,
+      maxWidth: _secretFormWidth,
       // Esc ends the guided walk, as in every section form.
       onCancel: () => _guided = false,
-      fields: _formFields(
-        group,
-        base,
-        generate: true,
-        preset: generate ? const {'#from': 'generate → env var'} : const {},
-      ),
+      fields: fields,
       onSubmit: (fields) async {
         final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {
@@ -1104,7 +1191,7 @@ class ConfigWizardView {
             target,
             source,
             text,
-            tokenName: name,
+            defaults: _secretDefaults(group, name),
           );
         });
         if (!ok) return false;
@@ -1126,11 +1213,12 @@ class ConfigWizardView {
     final group = ConfigFields.gitPackage;
     final mapPath = <Object>['upstreams', _packagesOf, 'git', 'packages'];
     final base = name == null ? null : [...mapPath, name];
+    final fields = _formFields(group, base);
     _form = Form(
       title: name == null ? 'New git package' : 'Git package $name',
-      hint: 'Enter on Submit saves · Esc cancels',
+      hint: _formHint(fields),
       labelWidth: 17,
-      fields: _formFields(group, base),
+      fields: fields,
       onSubmit: (fields) async {
         final parsed = _parseForm(group, fields, base: base);
         if (parsed.error != null) {

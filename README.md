@@ -671,7 +671,7 @@ Other commands:
 At startup the relay prints its routes and the `PUB_HOSTED_URL` to use:
 
 ```text
-pub_relay 3.0.0
+pub_relay 3.0.1
   Config:      /home/relay/.pub_relay/pub_relay.yaml (default location)
   Listening:   http://0.0.0.0:8080/
   Public URL:  https://pub-relay.example.com/
@@ -731,10 +731,18 @@ packages with their package list), routes, git sources and security.
   built-in default applies. Each field's help line names that default.
 - **Tokens are never written into the file.** An upstream's or git source's
   token comes from an environment variable, a file, or (hosted upstreams)
-  `onepub login` / `dart pub token add`.
-- **Client tokens can be generated.** 64 random hex digits go either into
-  `pub_relay.env` under a variable you name, or into a private token file.
-  The token is never shown, and it is written only when you save.
+  `onepub login` / `dart pub token add`. Pick the source with `Space` or
+  `←→`.
+- **Suggested names.** Leave "Var / file" blank to use the name its help line
+  suggests: `PUB_RELAY_TOKEN_<NAME>` or `tokens/<name>.token` for a client
+  token, `PUB_RELAY_UPSTREAM_<ID>_TOKEN` or `tokens/upstream-<id>.token` for
+  an upstream, and `PUB_RELAY_GIT_<ID>_TOKEN` or `tokens/git-<id>.token` for
+  a git source. Token files go in the pub_relay home, or beside the config
+  when there is none.
+- **Client tokens can be generated.** A new client token starts on
+  `generate → env var`. 64 random hex digits go either into `pub_relay.env`
+  or into a private token file. The token is never shown, and it is written
+  only when you save.
 - **Secure by default.** When you make the relay reachable by others (any
   host other than loopback, a trusted proxy, or a public URL), the wizard
   offers to generate a client token at once.

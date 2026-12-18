@@ -1,3 +1,23 @@
+## 3.0.1
+
+### Changed
+
+- **`config wizard`: choices say how to change them.** Every form with a
+  choice says `Space/←→ choose` in its key hint, and a token's source field
+  says so in its help line. Before, nothing showed that the arrows pick the
+  token source.
+- **`config wizard`: token variables and files get suggested names.** The
+  "Var / file" help line shows the name a blank field uses, and a blank
+  field now takes it for every source: `PUB_RELAY_TOKEN_<NAME>` or
+  `tokens/<name>.token` for a client token, `PUB_RELAY_UPSTREAM_<ID>_TOKEN`
+  or `tokens/upstream-<id>.token` for an upstream, and
+  `PUB_RELAY_GIT_<ID>_TOKEN` or `tokens/git-<id>.token` for a git source.
+  Before, a blank env var or file was an error. Generated token file names
+  now replace characters other than letters, digits, `.`, `_` and `-` with
+  `_`.
+- **`config wizard`: a new client token starts on `generate → env var`**
+  instead of `none`, which a client token cannot use.
+
 ## 3.0.0
 
 ### Breaking
