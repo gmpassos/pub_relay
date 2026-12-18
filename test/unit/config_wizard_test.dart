@@ -164,6 +164,10 @@ void main() {
     var doc = s.document;
     expect(doc.get(['upstreams', 1, 'auth', 'token_from']), 'onepub');
     expect(doc.get(['routes', 1, 'upstream']), 'onepub');
+    // Written as block YAML, the way a person would, not `- {id: …}`.
+    expect(doc.text, contains('\n  - id: onepub\n'));
+    expect(doc.text, contains('\n    auth:\n      token_from: onepub'));
+    expect(doc.text, isNot(contains('- {')));
 
     // Rename pub-dev: its route and default_upstream follow.
     await w.press([Keys.home, Keys.enter]);

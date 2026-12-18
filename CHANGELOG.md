@@ -1,3 +1,25 @@
+## 3.0.2
+
+### Fixed
+
+- **`config wizard`: new list items are written as block YAML.** Each new
+  upstream, route, git source or client token used to come out on one flow
+  line (`- {auth: {mode: token, …}, id: onepub, url: …}`). It is now
+  written as you would write it, one key per line. Its values were already
+  right, so a file with such a line still works. To lay one out as a block,
+  edit it by hand or remove the item and add it again.
+- **`config wizard`: a new item goes where you would put it.** It goes right
+  after the last item and that item's own comments. Before, it went after
+  the comments that follow the list, so a comment about the next section,
+  such as `# Routes …`, ended up above the new item.
+- **`config wizard`: every edit is read back before it is kept.** The YAML
+  library can place an edit in the wrong list item (the last one, followed
+  by comments). It checks for this only in development builds, so an
+  installed `pub_relay` could have written a key, such as an upstream's
+  `auth`, into another upstream. Each edit is now checked against the
+  intended document. A wrong one is undone and redone by rewriting the
+  item.
+
 ## 3.0.1
 
 ### Changed

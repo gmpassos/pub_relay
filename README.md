@@ -671,7 +671,7 @@ Other commands:
 At startup the relay prints its routes and the `PUB_HOSTED_URL` to use:
 
 ```text
-pub_relay 3.0.1
+pub_relay 3.0.2
   Config:      /home/relay/.pub_relay/pub_relay.yaml (default location)
   Listening:   http://0.0.0.0:8080/
   Public URL:  https://pub-relay.example.com/
