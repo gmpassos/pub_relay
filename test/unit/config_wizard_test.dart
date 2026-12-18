@@ -351,6 +351,133 @@ void main() {
     await w.done; // nothing changed: quits at once
   });
 
+  group('suggestions', () {
+    test('built-in defaults and the cache directory; → accepts', () async {
+      final s = session('server:\n  port: 8080\n')..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([Keys.enter]); // Server
+      // Host is empty: its default is offered, with how to take it.
+      expect(w.screen, contains('▏127.0.0.1'));
+      expect(w.screen, contains('→ accepts the suggestion'));
+      await w.press([Keys.right]);
+      expect(w.screen, contains('127.0.0.1▏'));
+      // Public URL has no default and nothing to suggest.
+      await w.press([Keys.down, Keys.down]);
+      expect(w.screen, isNot(contains('→ accepts the suggestion')));
+      await w.submitFromTop();
+      expect(s.document.get(['server', 'host']), '127.0.0.1');
+
+      // A blank field still means "the default": nothing is written.
+      await w.press([Keys.down, Keys.enter]); // Cache
+      expect(w.screen, contains('▏cache')); // relative to the config
+      await w.submitFromTop();
+      expect(s.document.get(['cache', 'directory']), isNull);
+      await w.press(['q', 'y']);
+      await w.done;
+    });
+
+    test('upstream URL, route prefix and upstream, default upstream', () async {
+      final s = session(
+        'upstreams:\n'
+        '  - id: pub-dev\n'
+        '    url: https://pub.dev\n'
+        '  - id: onepub\n'
+        '    url: https://onepub.example/\n'
+        'routes:\n'
+        '  - prefix: /\n'
+        '    upstream: pub-dev\n',
+      )..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 4; i++) Keys.down, Keys.enter, 'a']);
+      await w.press([Keys.down, Keys.enter]); // hosted repository
+      await w.press(['pubdev', Keys.down]);
+      expect(w.screen, contains('▏https://pub.dev'));
+      await w.press(['x', Keys.backspace]); // typed text hides it
+      await w.press([#esc, #esc]);
+
+      // Routes: the upstream no route serves yet.
+      await w.press([Keys.down, Keys.enter, 'a']);
+      expect(w.screen, contains('▏/onepub/'));
+      await w.press([Keys.right, Keys.down]);
+      expect(w.screen, contains('▏onepub'));
+      await w.press([Keys.right]);
+      await w.submitFromTop();
+      expect(s.document.get(['routes', 1, 'prefix']), '/onepub/');
+      expect(
+        '${s.document.get(['routes', 1, 'upstream'])}',
+        contains('onepub'),
+      );
+
+      // The default upstream: pub-dev, being listed.
+      await w.press(['d']);
+      expect(w.screen, contains('▏pub-dev'));
+      await w.press([#esc, #esc, 'q', 'y']);
+      await w.done;
+    });
+
+    test('git source URL and username, view source and repositories', () async {
+      final s = session(
+        'git:\n'
+        '  sources:\n'
+        '    - id: gh\n'
+        '      url: https://github.com\n'
+        '      repositories: [acme/*]\n',
+      )..isNew = false;
+      final w = await Wizard.start(s);
+      await w.press(['A']); // advanced fields: the username is one
+      await w.press([for (var i = 0; i < 6; i++) Keys.down, Keys.enter, 'a']);
+      await w.press(['gitlab-corp', Keys.down]);
+      expect(w.screen, contains('▏https://gitlab.com'));
+      await w.press([Keys.right]);
+      expect(w.screen, contains('oauth2')); // the username, unfocused
+      await w.press([#esc, #esc]);
+
+      // A git packages upstream: its source and convention repository.
+      await w.press([Keys.up, Keys.up, Keys.enter, 'a']);
+      await w.press([Keys.right, Keys.down, Keys.enter]); // git packages
+      expect(w.screen, contains('acme/{{package}}'));
+      expect(w.screen, contains('v{{version}}')); // the tag pattern default
+      await w.press(['acme', Keys.down, Keys.right]);
+      await w.press([Keys.down, Keys.right]);
+      await w.submitFromTop();
+      expect(s.document.get(['upstreams', 1, 'git', 'source']), 'gh');
+      expect(
+        s.document.get(['upstreams', 1, 'git', 'convention', 'repository']),
+        'acme/{{package}}',
+      );
+
+      // A package: the repository follows its name.
+      await w.press([Keys.end, Keys.up, 'p', 'a', 'tools', Keys.down]);
+      expect(w.screen, contains('▏acme/tools'));
+      await w.press([Keys.right]);
+      await w.submitFromTop();
+      expect(
+        s.document.get(['upstreams', 1, 'git', 'packages', 'tools']),
+        'acme/tools',
+      );
+      await w.press([#esc, #esc, 'q', 'y']);
+      await w.done;
+    });
+
+    test("security: this machine's networks", () async {
+      final s = session('server:\n  port: 8080\n')
+        ..isNew = false
+        ..localNetworks = const ['192.168.1.0/24'];
+      final w = await Wizard.start(s);
+      await w.press([for (var i = 0; i < 7; i++) Keys.down, Keys.enter]);
+      expect(w.screen, contains('▏127.0.0.1/32, ::1/128, 192.168.1.0/24'));
+      await w.press([Keys.right]);
+      await w.submitFromTop();
+      expect(s.document.get(['security', 'allowed_networks']), [
+        '127.0.0.1/32',
+        '::1/128',
+        '192.168.1.0/24',
+      ]);
+      await w.press(['q', 'y']);
+      await w.done;
+    });
+  });
+
   group('review fixes', () {
     test('a failed submit leaves nothing behind (upstreams)', () async {
       final s = session('logging:\n  level: info\n')..isNew = false;

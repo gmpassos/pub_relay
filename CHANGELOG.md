@@ -19,6 +19,24 @@
   token file is now stored as `tokens/<name>.token` rather than an
   absolute path. Characters other than letters, digits, `.`, `_` and `-`
   become `_` in the names.
+- **`config wizard`: other empty fields suggest a value too**, shown dimmed;
+  → fills it in, and the help line says so. A blank field still means the
+  built-in default, so a suggestion is written only when you accept it.
+  - A hosted upstream named `pub-dev` (or `pubdev`, `pub`): `https://pub.dev`.
+  - A new route: `/<id>/` for the first upstream no route serves yet; its
+    upstream follows the prefix (`/onepub/` → `onepub`).
+  - The default upstream: `pub-dev` when listed, else the first upstream.
+  - A git source named after a known host (`github`, `gitlab`, `bitbucket`,
+    `codeberg`): its URL. Its username follows the host (`oauth2` for
+    GitLab, `x-token-auth` for Bitbucket).
+  - A git packages upstream: the first git source, and
+    `<owner>/{{package}}` from the owner that source allows (`acme/*`). A
+    package's repository: `<owner>/<package>`.
+  - The cache directory: the one the relay uses by default.
+  - Allowed networks: `127.0.0.1/32`, `::1/128` and this machine's private
+    networks (as `/24`).
+  - Every other field with a built-in default (timeouts, TTLs, sizes, port,
+    tag pattern…) offers that default.
 - **`config wizard`: a new client token starts on `generate → env var`**
   instead of `none`, which a client token cannot use.
 - Requires omnytui 1.1.0, for suggestions in text fields.

@@ -53,4 +53,14 @@ void main() {
     );
     expect(generateClientToken(), matches(RegExp(r'^[0-9a-f]{64}$')));
   });
+
+  test("this machine's private networks are /24 CIDRs", () async {
+    // What the machine has is unknown; each entry must be a private /24.
+    final private = RegExp(
+      r'^(10\.\d+|172\.(1[6-9]|2\d|3[01])|192\.168)\.\d+\.0/24$',
+    );
+    final nets = await localNetworkCidrs();
+    expect(nets, everyElement(matches(private)));
+    expect(nets.toSet(), hasLength(nets.length)); // no duplicates
+  });
 }

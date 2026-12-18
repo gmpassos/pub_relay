@@ -729,6 +729,11 @@ packages with their package list), routes, git sources and security.
   shown.
 - **Defaults.** A blank field, or `(default)`, removes the key, so the
   built-in default applies. Each field's help line names that default.
+- **Suggestions.** An empty field shows a suggested value, dimmed: the
+  built-in default, or one worked out from the rest of the file (pub.dev's
+  URL for a `pub-dev` upstream, `/<id>/` for a new route, a git host's URL
+  and username, `<owner>/<package>` for a git package, this machine's
+  networks…). Press `→` to fill it in; a field left blank stays unset.
 - **Tokens are never written into the file.** An upstream's or git source's
   token comes from an environment variable, a file, or (hosted upstreams)
   `onepub login` / `dart pub token add`. Pick the source with `Space` or

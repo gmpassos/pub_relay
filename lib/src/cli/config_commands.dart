@@ -438,7 +438,7 @@ ConfigSession? _openConfigSession(
   final file = File(path);
   final exists = file.existsSync();
   try {
-    return ConfigSession(
+    final session = ConfigSession(
       path: path,
       document: ConfigDocument(
         exists ? file.readAsStringSync() : starterConfig(),
@@ -460,6 +460,10 @@ ConfigSession? _openConfigSession(
         return const LineSplitter().convert('$summary');
       },
     );
+    // Listed in the background: only the Security form's suggestion uses
+    // them, long after the wizard opens, and the session stays sync to open.
+    unawaited(localNetworkCidrs().then((nets) => session.localNetworks = nets));
+    return session;
   } on YamlException catch (e) {
     (err ?? context.err).writeln(
       '$path is not valid YAML (${e.message}); fix it with '

@@ -63,6 +63,34 @@ String generateClientToken() {
   ].join();
 }
 
+/// This machine's private IPv4 networks (10/8, 172.16/12, 192.168/16) as
+/// `/24` CIDRs, one per address, for the wizard to suggest as
+/// `security.allowed_networks`. Dart exposes no netmask, and /24 is the
+/// common office and home subnet; the user can widen it. Empty when the
+/// interfaces cannot be listed.
+Future<List<String>> localNetworkCidrs() async {
+  try {
+    final interfaces = await NetworkInterface.list(
+      type: InternetAddressType.IPv4,
+    );
+    return {
+      for (final interface in interfaces)
+        for (final address in interface.addresses)
+          if (_isPrivateIPv4(address.rawAddress))
+            '${address.rawAddress.take(3).join('.')}.0/24',
+    }.toList();
+  } on Object {
+    return const [];
+  }
+}
+
+/// Whether [raw] (4 bytes) is in a private IPv4 range (RFC 1918).
+bool _isPrivateIPv4(List<int> raw) =>
+    raw.length == 4 &&
+    (raw[0] == 10 ||
+        (raw[0] == 172 && raw[1] >= 16 && raw[1] <= 31) ||
+        (raw[0] == 192 && raw[1] == 168));
+
 /// Writes [secret] to [path] readable by its owner only: the file is created
 /// empty, restricted ([restrictToOwner]), and only then written, so the
 /// secret is never readable by others, even briefly. Refuses to overwrite an

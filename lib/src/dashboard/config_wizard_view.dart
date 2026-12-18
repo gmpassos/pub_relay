@@ -749,8 +749,8 @@ class ConfigWizardView {
                 'Var / file',
                 value: preset['${f.key}#value'] ?? value,
                 help:
-                    'Env var name or token file path. → fills in the '
-                    'suggestion; left blank, it is used.',
+                    'Env var name or token file path. Left blank, the '
+                    'suggestion is used.',
                 key: '${f.key}#value',
                 // `out` is the list being built: read live as the user
                 // types the name and picks the source.
@@ -764,11 +764,186 @@ class ConfigWizardView {
               value: preset[f.key] ?? f.display(current),
               help: _help(f),
               key: f.key,
+              // Read live from `out`, so it follows the other fields.
+              suggest: () => _suggestionFor(group, f, out),
             ),
           );
       }
     }
     return out;
+  }
+
+  // ------------------------------------------------------------ suggestions
+
+  /// The value an empty text field [f] of [group] offers (→ fills it in),
+  /// from the form's [fields] as typed so far and the rest of the file; else
+  /// the field's built-in default, when that is a plain value. A blank field
+  /// still means "unset": a suggestion is only written when accepted.
+  String? _suggestionFor(
+    FieldGroup group,
+    ConfigField f,
+    List<FormField> fields,
+  ) {
+    String valueOf(String key) {
+      for (final field in fields) {
+        if (field.key == key) return field.value.trim();
+      }
+      return '';
+    }
+
+    final specific = switch ((group.id, f.key)) {
+      ('upstream', 'url') => _knownHostedUrl(valueOf('id')),
+      ('route', 'prefix') => _suggestRoutePrefix(valueOf('upstream')),
+      ('route', 'upstream') => _suggestRouteUpstream(valueOf('prefix')),
+      ('root', 'default_upstream') => _suggestDefaultUpstream(),
+      ('git-source', 'url') => _knownGitHost(valueOf('id')),
+      ('git-source', 'auth.username') => _gitUsernameFor(valueOf('url')),
+      ('git-view', 'git.source') => _gitSourceIds().firstOrNull,
+      ('git-view', 'git.convention.repository') => switch (_gitOwner(
+        valueOf('git.source').isEmpty
+            ? _gitSourceIds().firstOrNull
+            : valueOf('git.source'),
+      )) {
+        final owner? => '$owner/{{package}}',
+        null => null,
+      },
+      ('git-package', 'repository') => switch ((
+        _gitOwner('${_doc.get(['upstreams', _packagesOf, 'git', 'source'])}'),
+        valueOf('name'),
+      )) {
+        (final owner?, final name) when name.isNotEmpty => '$owner/$name',
+        _ => null,
+      },
+      ('cache', 'directory') => _suggestCacheDirectory(),
+      ('security', 'allowed_networks') => [
+        '127.0.0.1/32',
+        '::1/128',
+        ...session.localNetworks,
+      ].join(', '),
+      _ => null,
+    };
+    if (specific != null) return specific;
+    // A default such as "none (token when a token is set)" describes rather
+    // than names a value: only a single word is offered.
+    final fallback = f.defaultText;
+    return fallback == null || fallback.contains(RegExp(r'\s'))
+        ? null
+        : fallback;
+  }
+
+  /// The URL of a well-known hosted repository named by upstream [id]:
+  /// pub.dev for `pub-dev` and its spellings.
+  static String? _knownHostedUrl(String id) =>
+      const {
+        'pub-dev',
+        'pubdev',
+        'pub_dev',
+        'pub.dev',
+        'pub',
+      }.contains(id.toLowerCase())
+      ? 'https://pub.dev'
+      : null;
+
+  /// The URL of a well-known git host named in git source [id] (`github`,
+  /// `github-acme`, …).
+  static String? _knownGitHost(String id) {
+    final lower = id.toLowerCase();
+    for (final MapEntry(key: name, value: url) in const {
+      'github': 'https://github.com',
+      'gitlab': 'https://gitlab.com',
+      'bitbucket': 'https://bitbucket.org',
+      'codeberg': 'https://codeberg.org',
+    }.entries) {
+      if (lower.contains(name)) return url;
+    }
+    return null;
+  }
+
+  /// The user name a git host expects with a token, where it is not the
+  /// `x-access-token` default: GitLab takes `oauth2`, Bitbucket
+  /// `x-token-auth`. `null` lets the default be suggested.
+  static String? _gitUsernameFor(String url) {
+    final lower = url.toLowerCase();
+    if (lower.contains('gitlab')) return 'oauth2';
+    if (lower.contains('bitbucket')) return 'x-token-auth';
+    return null;
+  }
+
+  /// The upstream ids of the file; `pub-dev` alone when it lists none (the
+  /// built-in upstream).
+  List<String> _upstreamIds() {
+    if (_doc.get(const ['upstreams']) == null) return const ['pub-dev'];
+    return [
+      for (final u in _doc.listAt(const ['upstreams']))
+        if (u is Map && u['id'] != null) '${u['id']}',
+    ];
+  }
+
+  /// The git source ids of the file.
+  List<String> _gitSourceIds() => [
+    for (final s in _doc.listAt(const ['git', 'sources']))
+      if (s is Map && s['id'] != null) '${s['id']}',
+  ];
+
+  /// The upstream ids the file's routes already serve.
+  Set<String> _routedUpstreams() => {
+    for (final r in _doc.listAt(const ['routes']))
+      if (r is Map)
+        for (final key in const ['upstream', 'upstreams'])
+          ...switch (r[key]) {
+            final List<Object?> ids => ids.map((id) => '$id'),
+            final Object id => ['$id'],
+            null => const <String>[],
+          },
+  };
+
+  /// A route prefix: `/<id>/` for the upstream typed in the route form
+  /// ([upstream], when it is one id), else for the first upstream no route
+  /// serves yet.
+  String? _suggestRoutePrefix(String upstream) {
+    if (upstream.isNotEmpty && !upstream.contains(',')) return '/$upstream/';
+    final routed = _routedUpstreams();
+    final id = _upstreamIds().where((id) => !routed.contains(id)).firstOrNull;
+    return id == null ? null : '/$id/';
+  }
+
+  /// A route's upstream: the one whose id is the [prefix] (`/onepub/` →
+  /// `onepub`).
+  String? _suggestRouteUpstream(String prefix) {
+    final id = prefix.replaceAll('/', '');
+    return id.isNotEmpty && _upstreamIds().contains(id) ? id : null;
+  }
+
+  /// The default upstream: `pub-dev` when listed, else the first upstream.
+  String? _suggestDefaultUpstream() {
+    final ids = _upstreamIds();
+    return ids.contains('pub-dev') ? 'pub-dev' : ids.firstOrNull;
+  }
+
+  /// The owner in the first repository pattern git source [sourceId]
+  /// allows (`acme` for `acme/*`), or `null`.
+  String? _gitOwner(String? sourceId) {
+    for (final s in _doc.listAt(const ['git', 'sources'])) {
+      if (s is! Map || '${s['id']}' != sourceId) continue;
+      final repos = s['repositories'];
+      final first = switch (repos) {
+        final List<Object?> list when list.isNotEmpty => '${list.first}',
+        final String one => one,
+        _ => null,
+      };
+      final owner = first?.split('/').first ?? '';
+      return owner.isEmpty || owner.contains('*') ? null : owner;
+    }
+    return null;
+  }
+
+  /// The cache directory the relay uses when the file sets none, relative
+  /// to the config when inside its directory (as the loader resolves it).
+  String _suggestCacheDirectory() {
+    final configDir = p.dirname(p.absolute(session.path));
+    final dir =
+        session.defaultCacheDirectory ?? p.join(configDir, '.pub_relay_cache');
+    return p.isWithin(configDir, dir) ? p.relative(dir, from: configDir) : dir;
   }
 
   /// The current value of [f] at [base]. A route's `upstream` field shows
